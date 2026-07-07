@@ -1,0 +1,47 @@
+package com.altraplayer.mobile.ui
+
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.filled.Category
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.ui.graphics.vector.ImageVector
+
+/** Route strings and argument helpers for the whole app. */
+object Routes {
+    const val SONGS = "songs"
+    const val ALBUMS = "albums"
+    const val ARTISTS = "artists"
+    const val GENRES = "genres"
+    const val PLAYLISTS = "playlists"
+
+    const val NOW_PLAYING = "now_playing"
+    const val QUEUE = "queue"
+    const val SEARCH = "search"
+    const val SETTINGS = "settings"
+
+    const val ALBUM_DETAIL = "album/{albumId}"
+    const val ARTIST_DETAIL = "artist/{artistId}"
+    const val GENRE_DETAIL = "genre/{genreId}"
+    const val PLAYLIST_DETAIL = "playlist/{key}"
+
+    fun album(id: Long) = "album/$id"
+    fun artist(id: Long) = "artist/$id"
+    fun genre(id: Long) = "genre/$id"
+    fun userPlaylist(id: Long) = "playlist/user:$id"
+    fun smartPlaylist(smart: SmartPlaylist) = "playlist/smart:${smart.key}"
+}
+
+/**
+ * The five primary bottom-navigation destinations, in navigation order:
+ * Artists → Albums → Songs → Genres → Playlists. Artists is the start
+ * destination, so repeated Back lands on Artists before exiting.
+ */
+enum class TopDestination(val route: String, val label: String, val icon: ImageVector) {
+    ARTISTS(Routes.ARTISTS, "Artists", Icons.Filled.Person),
+    ALBUMS(Routes.ALBUMS, "Albums", Icons.Filled.Album),
+    SONGS(Routes.SONGS, "Songs", Icons.Filled.MusicNote),
+    GENRES(Routes.GENRES, "Genres", Icons.Filled.Category),
+    PLAYLISTS(Routes.PLAYLISTS, "Playlists", Icons.AutoMirrored.Filled.QueueMusic),
+}

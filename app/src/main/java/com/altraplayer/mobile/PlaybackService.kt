@@ -1,0 +1,342 @@
+package com.altraplayer.mobile
+
+import android.content.Context
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+import com.altraplayer.mobile.playback.toMediaItem
+import com.altraplayer.mobile.remote.RemoteControlServer
+import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+
+/**
+ * Hosts the ExoPlayer instance and exposes it as a [MediaSession] so the
+ * system (notification, lock screen, Bluetooth, Android Auto) can control
+ * playback and the app can keep playing in the background.
+ *
+ * Gapless playback is handled automatically by ExoPlayer for playlists —
+ * as long as tracks are queued as media items, it decodes ahead and
+ * transitions without a gap (and honors encoder-delay/padding on MP3/AAC).
+ */
+class PlaybackService : MediaSessionService() {
+
+    private var mediaSession: MediaSession? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var audioManager: AudioManager? = null
+    private var deviceCallback: AudioDeviceCallback? = null
+
+    // Mirrors the "Resume on headset connect" setting.
+    @Volatile private var resumeOnHeadsetConnect = false
+    // The framework fires onAudioDevicesAdded once at registration with the
+    // already-connected devices; ignore that so we only react to *new* ones.
+    private var sawInitialDevices = false
+
+    // --- Remote control ---
+    private var player: ExoPlayer? = null
+    @Volatile private var remoteServer: RemoteControlServer? = null
+    @Volatile private var remoteToken: String = ""
+    // `runningPort` is the source of truth for what we intend to be serving (it's
+    // set synchronously); `remoteServer` may briefly be null while a restart
+    // thread rebinds, so we must not key restart decisions off it.
+    private var runningPort = -1
+    private var runningToken = ""
+
+    override fun onCreate() {
+        super.onCreate()
+
+        val exo = ExoPlayer.Builder(this)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                    .build(),
+                /* handleAudioFocus = */ true,
+            )
+            // Pause instead of blasting audio when headphones are unplugged.
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+        player = exo
+
+        mediaSession = MediaSession.Builder(this, exo)
+            .setCallback(sessionCallback)
+            .build()
+
+        observeResumeSetting()
+        registerHeadsetResume(exo)
+
+        // Remote control: broadcast on player events, tick position ~1 Hz.
+        exo.addListener(remoteBroadcastListener)
+        observeRemoteSetting(exo)
+        mainHandler.postDelayed(positionTicker, POSITION_TICK_MS)
+    }
+
+    // --- Media resumption ---
+
+    /**
+     * Handles the system's "playback resumption" request. Unlike the in-process
+     * [AudioDeviceCallback] above — which only fires while this service is alive —
+     * this path lets the platform **cold-start** the app: when the user hits play
+     * on a Bluetooth headset / wired remote / Android Auto (or taps the resumable
+     * media notification), the system starts [PlaybackService] and calls this to
+     * rebuild the last queue. That is how other players resume "even when they
+     * appear not to be running": the media-button broadcast is delivered to
+     * Media3's manifest-declared `MediaButtonReceiver`, which starts us.
+     */
+    private val sessionCallback = object : MediaSession.Callback {
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
+            serviceScope.launch {
+                try {
+                    val resumption = buildResumptionQueue()
+                    if (resumption != null) {
+                        future.set(resumption)
+                    } else {
+                        // Nothing to resume — reject so the framework doesn't try
+                        // to play an empty queue.
+                        future.setException(UnsupportedOperationException("no saved queue"))
+                    }
+                } catch (ex: Exception) {
+                    Log.e(TAG, "playback resumption failed: ${ex.message}")
+                    future.setException(ex)
+                }
+            }
+            return future
+        }
+    }
+
+    /**
+     * Rebuild the persisted queue for [onPlaybackResumption]. Loads the saved
+     * song ids from Room, rescans the chosen folder to resolve them to playable
+     * [Song]s (this service has no in-memory library snapshot), and restores the
+     * track index + position the user left off with. Returns null when there is
+     * nothing to resume.
+     */
+    private suspend fun buildResumptionQueue(): MediaSession.MediaItemsWithStartPosition? {
+        val container = applicationContext.appContainer
+        val repo = container.musicRepository
+        val settings = container.settingsRepository
+
+        val savedIds = repo.loadQueue()
+        if (savedIds.isEmpty()) return null
+
+        val appSettings = settings.settings.first()
+        val snapshot = repo.scan(
+            ignoreShortTracks = appSettings.ignoreShortTracks,
+            relativePath = appSettings.musicFolderRelativePath,
+            absolutePath = appSettings.musicFolderAbsolutePath,
+        )
+        val songById = snapshot.songs.associateBy { it.id }
+        val songs = savedIds.mapNotNull { songById[it] }
+        if (songs.isEmpty()) return null
+
+        val saved = settings.loadPlaybackState()
+        val startIndex = (saved?.index ?: 0).coerceIn(0, songs.lastIndex)
+        val startPositionMs = saved?.positionMs ?: 0L
+
+        // Shuffle/repeat aren't part of MediaItemsWithStartPosition; apply them to
+        // the player so resumption honors the mode the user left off with.
+        player?.let { p ->
+            p.shuffleModeEnabled = saved?.shuffle ?: false
+            p.repeatMode = saved?.repeatMode ?: Player.REPEAT_MODE_OFF
+        }
+
+        return MediaSession.MediaItemsWithStartPosition(
+            songs.map { it.toMediaItem() },
+            startIndex,
+            startPositionMs,
+        )
+    }
+
+    // --- Remote control server ---
+
+    /** Push status/queue to remotes whenever playback state changes. */
+    private val remoteBroadcastListener = object : Player.Listener {
+        override fun onEvents(p: Player, events: Player.Events) {
+            val srv = remoteServer ?: return
+            if (events.containsAny(
+                    Player.EVENT_IS_PLAYING_CHANGED,
+                    Player.EVENT_PLAYBACK_STATE_CHANGED,
+                    Player.EVENT_MEDIA_ITEM_TRANSITION,
+                    Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED,
+                    Player.EVENT_REPEAT_MODE_CHANGED,
+                    Player.EVENT_VOLUME_CHANGED,
+                    Player.EVENT_MEDIA_METADATA_CHANGED,
+                )
+            ) {
+                srv.broadcastStatus()
+            }
+            if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION)) {
+                srv.broadcastQueue()
+            }
+        }
+    }
+
+    /** While playing, push position ~1 Hz (state events alone don't cover the ticking clock). */
+    private val positionTicker = object : Runnable {
+        override fun run() {
+            val srv = remoteServer
+            if (srv != null && player?.isPlaying == true) srv.broadcastStatus()
+            mainHandler.postDelayed(this, POSITION_TICK_MS)
+        }
+    }
+
+    /** Start/stop/restart the server as the remote settings change. */
+    private fun observeRemoteSetting(exo: ExoPlayer) {
+        val settings = applicationContext.appContainer.settingsRepository
+        serviceScope.launch {
+            settings.settings.collect { s ->
+                remoteToken = s.remoteToken
+                if (s.remoteEnabled) {
+                    when {
+                        // First enable, or the port changed: (re)bind the socket.
+                        runningPort != s.remotePort -> {
+                            runningPort = s.remotePort
+                            runningToken = s.remoteToken
+                            restartRemote(exo, s.remotePort)
+                        }
+                        // Only the token rotated: kick clients so they re-auth —
+                        // no rebind (which would race the old socket's teardown).
+                        runningToken != s.remoteToken -> {
+                            runningToken = s.remoteToken
+                            remoteServer?.kickAll()
+                        }
+                    }
+                } else if (runningPort != -1) {
+                    runningPort = -1
+                    runningToken = ""
+                    stopRemote()
+                }
+            }
+        }
+    }
+
+    /**
+     * Stop any current server and start a fresh one on [port] — sequenced on a
+     * single background thread so the new socket only binds *after* the old one
+     * has fully released the port (avoids a bind race that would leave the server
+     * dead but appearing started).
+     */
+    private fun restartRemote(exo: ExoPlayer, port: Int) {
+        val old = remoteServer
+        remoteServer = null
+        Thread {
+            if (old != null) try { old.stop(1000) } catch (_: Exception) {}
+            try {
+                val server = RemoteControlServer(
+                    port = port,
+                    player = exo,
+                    mainHandler = mainHandler,
+                    contentResolver = contentResolver,
+                    tokenProvider = { remoteToken },
+                )
+                server.start()
+                remoteServer = server
+                Log.i(TAG, "remote server started on port $port")
+            } catch (ex: Exception) {
+                Log.e(TAG, "failed to start remote server: ${ex.message}")
+                remoteServer = null
+            }
+        }.start()
+    }
+
+    private fun stopRemote() {
+        val server = remoteServer ?: return
+        remoteServer = null
+        // stop() blocks up to the timeout — never on the main thread, and on a
+        // plain thread so it still completes if the service scope is being torn down.
+        Thread { try { server.stop(1000) } catch (_: Exception) {} }.start()
+    }
+
+    /** Keep [resumeOnHeadsetConnect] in sync with the persisted setting. */
+    private fun observeResumeSetting() {
+        val settings = applicationContext.appContainer.settingsRepository
+        serviceScope.launch {
+            settings.settings
+                .map { it.resumeOnHeadsetConnect }
+                .collect { resumeOnHeadsetConnect = it }
+        }
+    }
+
+    /** Resume playback when a headphone/Bluetooth output device connects. */
+    private fun registerHeadsetResume(player: ExoPlayer) {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        audioManager = am
+        val callback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                if (!sawInitialDevices) {
+                    // Devices already connected when the service started — don't
+                    // spontaneously start playing on launch.
+                    sawInitialDevices = true
+                    return
+                }
+                if (!resumeOnHeadsetConnect) return
+                if (addedDevices.none { it.isSink && isHeadphoneOutput(it.type) }) return
+                // Only resume if there's something loaded and we're not already
+                // set to play.
+                if (player.mediaItemCount > 0 && !player.playWhenReady) {
+                    player.play()
+                }
+            }
+        }
+        deviceCallback = callback
+        am.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
+    }
+
+    private fun isHeadphoneOutput(type: Int): Boolean = when (type) {
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+        AudioDeviceInfo.TYPE_USB_HEADSET,
+        -> true
+        AudioDeviceInfo.TYPE_BLE_HEADSET ->
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        else -> false
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
+        mediaSession
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(positionTicker)
+        stopRemote()
+        player?.removeListener(remoteBroadcastListener)
+        deviceCallback?.let { audioManager?.unregisterAudioDeviceCallback(it) }
+        deviceCallback = null
+        audioManager = null
+        serviceScope.cancel()
+        mediaSession?.run {
+            player.release()
+            release()
+        }
+        mediaSession = null
+        player = null
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val TAG = "PlaybackService"
+        private const val POSITION_TICK_MS = 1000L
+    }
+}

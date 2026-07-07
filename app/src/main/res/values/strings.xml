@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Altra Player</string>
+    <string name="permission_rationale">Altra Player needs access to your audio files to build your music library.</string>
+    <string name="grant_permission">Grant access</string>
+    <string name="no_songs">No audio files found on this device.</string>
+    <string name="scanning">Scanning your library…</string>
+</resources>

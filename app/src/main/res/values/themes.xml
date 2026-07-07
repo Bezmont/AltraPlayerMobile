@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Base theme. The actual colors are driven by Compose (Material 3);
+         this only needs to be a Material-based theme with no action bar so
+         Compose can draw edge-to-edge. A solid black windowBackground gives a
+         black cold-start window (and, being a single color, is also used as the
+         Android 12+ splash background). -->
+    <style name="Theme.AltraPlayerMobile" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/splash_background</item>
+    </style>
+</resources>
