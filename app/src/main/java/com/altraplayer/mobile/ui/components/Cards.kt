@@ -76,6 +76,7 @@ fun MediaRow(
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
     selected: Boolean = false,
+    trailingContent: (@Composable () -> Unit)? = null,
 ) {
     ListItem(
         headlineContent = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -87,6 +88,7 @@ fun MediaRow(
                 shape = if (circular) CircleShape else androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
             )
         },
+        trailingContent = trailingContent,
         colors = if (selected) {
             ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
         } else {

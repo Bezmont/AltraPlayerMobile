@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -48,6 +49,12 @@ data class AppSettings(
     val remotePort: Int = 5000,
     /** 6-char pairing code a remote must send to authenticate ("" until generated). */
     val remoteToken: String = "",
+    /** Equalizer on/off — mirrored onto the live `Equalizer` on every attach. */
+    val eqEnabled: Boolean = false,
+    /** Per-band levels in millibels, restored directly (never via preset index). */
+    val eqBandLevels: List<Int> = emptyList(),
+    /** Cosmetic "currently selected preset" hint; "" means Custom. Not restored by index. */
+    val eqPresetName: String = "",
 ) {
     val hasMusicFolder: Boolean
         get() = musicFolderRelativePath != null || musicFolderAbsolutePath != null
@@ -84,6 +91,11 @@ class SettingsRepository(private val context: Context) {
         val REMOTE_ENABLED = booleanPreferencesKey("remote_enabled")
         val REMOTE_PORT = intPreferencesKey("remote_port")
         val REMOTE_TOKEN = stringPreferencesKey("remote_token")
+        val RADIO_FAVORITES = stringSetPreferencesKey("radio_favorites")
+        val LAST_RADIO_STATION = stringPreferencesKey("last_radio_station")
+        val EQ_ENABLED = booleanPreferencesKey("eq_enabled")
+        val EQ_BAND_LEVELS = stringPreferencesKey("eq_band_levels")
+        val EQ_PRESET_NAME = stringPreferencesKey("eq_preset_name")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -105,6 +117,13 @@ class SettingsRepository(private val context: Context) {
             remoteEnabled = prefs[Keys.REMOTE_ENABLED] ?: false,
             remotePort = prefs[Keys.REMOTE_PORT] ?: 5000,
             remoteToken = prefs[Keys.REMOTE_TOKEN] ?: "",
+            eqEnabled = prefs[Keys.EQ_ENABLED] ?: false,
+            eqBandLevels = prefs[Keys.EQ_BAND_LEVELS]
+                ?.takeIf { it.isNotBlank() }
+                ?.split(",")
+                ?.mapNotNull { it.toIntOrNull() }
+                ?: emptyList(),
+            eqPresetName = prefs[Keys.EQ_PRESET_NAME] ?: "",
         )
     }
 
@@ -192,6 +211,39 @@ class SettingsRepository(private val context: Context) {
             repeatMode = prefs[Keys.QUEUE_REPEAT] ?: 0,
         )
     }
+
+    // --- Radio ---
+    // Kept out of [settings] (their own flow) so a star toggle doesn't churn the
+    // whole app-settings stream. Favorite ids are "<serviceId>:<stationId>".
+    val radioFavorites: Flow<Set<String>> =
+        context.dataStore.data.map { it[Keys.RADIO_FAVORITES] ?: emptySet() }
+
+    suspend fun toggleRadioFavorite(id: String) = edit {
+        val current = it[Keys.RADIO_FAVORITES] ?: emptySet()
+        it[Keys.RADIO_FAVORITES] = if (id in current) current - id else current + id
+    }
+
+    /** Remember the last station started, so tapping Radio can resume it. */
+    suspend fun setLastRadioStation(serviceId: String, stationId: String) = edit {
+        it[Keys.LAST_RADIO_STATION] = "$serviceId:$stationId"
+    }
+
+    /** (serviceId, stationId) of the last station played, or null if none. */
+    suspend fun loadLastRadioStation(): Pair<String, String>? {
+        val raw = context.dataStore.data.first()[Keys.LAST_RADIO_STATION] ?: return null
+        val serviceId = raw.substringBefore(':', "")
+        val stationId = raw.substringAfter(':', "")
+        return if (serviceId.isNotEmpty() && stationId.isNotEmpty()) serviceId to stationId else null
+    }
+
+    // --- Equalizer ---
+    suspend fun setEqEnabled(enabled: Boolean) = edit { it[Keys.EQ_ENABLED] = enabled }
+
+    suspend fun setEqBandLevels(levels: List<Int>) = edit {
+        it[Keys.EQ_BAND_LEVELS] = levels.joinToString(",")
+    }
+
+    suspend fun setEqPresetName(name: String) = edit { it[Keys.EQ_PRESET_NAME] = name }
 
     suspend fun clearMusicFolder() = edit {
         it.remove(Keys.FOLDER_URI)

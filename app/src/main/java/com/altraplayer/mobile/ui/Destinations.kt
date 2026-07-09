@@ -6,6 +6,7 @@ import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.ui.graphics.vector.ImageVector
 
 /** Route strings and argument helpers for the whole app. */
@@ -15,11 +16,13 @@ object Routes {
     const val ARTISTS = "artists"
     const val GENRES = "genres"
     const val PLAYLISTS = "playlists"
+    const val RADIO = "radio"
 
     const val NOW_PLAYING = "now_playing"
     const val QUEUE = "queue"
     const val SEARCH = "search"
     const val SETTINGS = "settings"
+    const val EQUALIZER = "equalizer"
 
     const val ALBUM_DETAIL = "album/{albumId}"
     const val ARTIST_DETAIL = "artist/{artistId}"
@@ -38,10 +41,17 @@ object Routes {
  * Artists → Albums → Songs → Genres → Playlists. Artists is the start
  * destination, so repeated Back lands on Artists before exiting.
  */
-enum class TopDestination(val route: String, val label: String, val icon: ImageVector) {
+enum class TopDestination(
+    val route: String,
+    val label: String,
+    val icon: ImageVector,
+    /** Grouping in the navigation drawer: false = Local, true = Streaming. */
+    val streaming: Boolean = false,
+) {
     ARTISTS(Routes.ARTISTS, "Artists", Icons.Filled.Person),
     ALBUMS(Routes.ALBUMS, "Albums", Icons.Filled.Album),
     SONGS(Routes.SONGS, "Songs", Icons.Filled.MusicNote),
     GENRES(Routes.GENRES, "Genres", Icons.Filled.Category),
     PLAYLISTS(Routes.PLAYLISTS, "Playlists", Icons.AutoMirrored.Filled.QueueMusic),
+    RADIO(Routes.RADIO, "Radio", Icons.Filled.Radio, streaming = true),
 }

@@ -48,6 +48,7 @@ import com.altraplayer.mobile.ui.LibraryViewModel
 fun SettingsScreen(
     library: LibraryViewModel,
     onBack: () -> Unit,
+    onOpenEqualizer: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val settings by library.settings.collectAsStateWithLifecycle()
@@ -60,7 +61,6 @@ fun SettingsScreen(
             resolveFolderSelection(context, uri)?.let { library.setMusicFolder(it) }
         }
     }
-
     Scaffold(
         modifier = modifier,
         contentWindowInsets = WindowInsets(0),
@@ -192,8 +192,14 @@ fun SettingsScreen(
             }
 
             HorizontalDivider()
+            SectionHeader("Audio")
+            ListItem(
+                headlineContent = { Text("Equalizer") },
+                supportingContent = { Text("Bands, presets, on/off") },
+                modifier = Modifier.clickable { onOpenEqualizer() },
+            )
             SectionHeader("Audio (planned)")
-            listOf("Equalizer", "Bass Boost", "Stereo Widening", "Reverb", "Preamp", "Limiter", "DSP plugins")
+            listOf("Bass Boost", "Stereo Widening", "Reverb", "Preamp", "Limiter", "DSP plugins")
                 .forEach { name ->
                     ListItem(
                         headlineContent = { Text(name) },

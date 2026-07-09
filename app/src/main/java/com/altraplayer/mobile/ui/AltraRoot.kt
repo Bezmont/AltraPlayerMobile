@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -56,9 +57,13 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import android.net.Uri
 import com.altraplayer.mobile.data.model.Song
+import com.altraplayer.mobile.data.radio.RadioService
 import kotlinx.coroutines.launch
 import com.altraplayer.mobile.ui.components.MiniPlayer
+import com.altraplayer.mobile.ui.components.RadioDisplay
+import com.altraplayer.mobile.ui.radio.RadioScreen
 import com.altraplayer.mobile.ui.library.AlbumDetailScreen
 import com.altraplayer.mobile.ui.library.AlbumsScreen
 import com.altraplayer.mobile.ui.library.ArtistDetailScreen
@@ -71,6 +76,7 @@ import com.altraplayer.mobile.ui.library.SongsScreen
 import com.altraplayer.mobile.ui.nowplaying.NowPlayingScreen
 import com.altraplayer.mobile.ui.queue.QueueScreen
 import com.altraplayer.mobile.ui.search.SearchScreen
+import com.altraplayer.mobile.ui.equalizer.EqualizerScreen
 import com.altraplayer.mobile.ui.settings.SettingsScreen
 
 private val audioPermission: String
@@ -81,7 +87,7 @@ private val audioPermission: String
     }
 
 @Composable
-fun AltraRoot(library: LibraryViewModel) {
+fun AltraRoot(library: LibraryViewModel, radio: RadioViewModel) {
     val context = LocalContext.current
     var hasPermission by remember {
         mutableStateOf(
@@ -112,7 +118,7 @@ fun AltraRoot(library: LibraryViewModel) {
 
     androidx.compose.runtime.CompositionLocalProvider(LocalPlayback provides library.playback) {
         if (hasPermission) {
-            MainScaffold(library)
+            MainScaffold(library, radio)
         } else {
             PermissionRequest(onRequest = { audioLauncher.launch(audioPermission) })
         }
@@ -121,7 +127,7 @@ fun AltraRoot(library: LibraryViewModel) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MainScaffold(library: LibraryViewModel) {
+private fun MainScaffold(library: LibraryViewModel, radio: RadioViewModel) {
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val route = backStack?.destination?.route
@@ -139,6 +145,25 @@ private fun MainScaffold(library: LibraryViewModel) {
     val durationMs by playback.durationMs.collectAsStateWithLifecycle()
     val songsById by library.songsById.collectAsStateWithLifecycle()
     val currentSong: Song? = currentMediaId?.toLongOrNull()?.let { songsById[it] }
+
+    // Radio state: when a station is streaming, the mini player shows it instead
+    // of a library song (they share one player), and reserves the same space.
+    val currentRadioStation by playback.currentRadioStation.collectAsStateWithLifecycle()
+    val radioTrackTitle by playback.radioTrackTitle.collectAsStateWithLifecycle()
+    val radioDisplay: RadioDisplay? = currentRadioStation?.let { station ->
+        RadioDisplay(
+            title = station.title,
+            subtitle = radioTrackTitle?.takeIf { it.isNotBlank() }
+                ?: RadioService.fromId(station.serviceId).displayName,
+            artworkUri = station.imageUrl?.let { Uri.parse(it) },
+        )
+    }
+    // Whether the bottom overlay currently has content to reserve room for.
+    val hasNowPlaying = currentSong != null || radioDisplay != null
+
+    // Size of the preserved local music queue — drives the drawer's Local Queue
+    // entry, which is shown only when there's a queue to return to.
+    val localQueueCount by playback.localQueueCount.collectAsStateWithLifecycle()
 
     // Jump to Now Playing whenever the user initiates fresh playback anywhere —
     // but not while browsing the queue, where the user is deliberately choosing
@@ -168,6 +193,21 @@ private fun MainScaffold(library: LibraryViewModel) {
     val openSearch: () -> Unit = { navController.navigate(Routes.SEARCH) }
     val openSettings: () -> Unit = { navController.navigate(Routes.SETTINGS) }
 
+    // Return to the preserved music queue (restoring it from radio if needed) and
+    // open the Queue screen. Wired to the drawer's Local ▸ Queue entry. Re-root the
+    // back stack on the local library first, so Back from the queue leaves through
+    // the local stack rather than returning to the Radio browser (which would then
+    // auto-resume the station).
+    val openLocalQueue: () -> Unit = {
+        scope.launch { drawerState.close() }
+        if (currentRadioStation != null) playback.returnToLocalQueue()
+        navController.navigate(Routes.ARTISTS) {
+            popUpTo(navController.graph.id) { inclusive = true }
+            launchSingleTop = true
+        }
+        navController.navigate(Routes.QUEUE) { launchSingleTop = true }
+    }
+
     val navigateTop: (String) -> Unit = { dest ->
         scope.launch { drawerState.close() }
         navController.navigate(dest) {
@@ -192,7 +232,30 @@ private fun MainScaffold(library: LibraryViewModel) {
                     modifier = Modifier.padding(24.dp),
                 )
                 HorizontalDivider()
-                TopDestination.entries.forEach { dest ->
+
+                DrawerSectionLabel("Local")
+                TopDestination.entries.filter { !it.streaming }.forEach { dest ->
+                    NavigationDrawerItem(
+                        label = { Text(dest.label) },
+                        icon = { Icon(dest.icon, contentDescription = null) },
+                        selected = route == dest.route,
+                        onClick = { navigateTop(dest.route) },
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                    )
+                }
+                // Only offer the queue when there's something in it to return to.
+                if (localQueueCount > 0) {
+                    NavigationDrawerItem(
+                        label = { Text("Queue") },
+                        icon = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },
+                        selected = route == Routes.QUEUE,
+                        onClick = openLocalQueue,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                    )
+                }
+
+                DrawerSectionLabel("Streaming")
+                TopDestination.entries.filter { it.streaming }.forEach { dest ->
                     NavigationDrawerItem(
                         label = { Text(dest.label) },
                         icon = { Icon(dest.icon, contentDescription = null) },
@@ -220,7 +283,7 @@ private fun MainScaffold(library: LibraryViewModel) {
             // insets, no mini-player reservation (it hides the overlay).
             val screenInsets = Modifier.padding(
                 top = topInset,
-                bottom = if (currentSong != null) MiniPlayerBarHeight + navInset else navInset,
+                bottom = if (hasNowPlaying) MiniPlayerBarHeight + navInset else navInset,
             )
             val nowPlayingInsets = Modifier.padding(top = topInset, bottom = navInset)
             // A landscape two-pane browser (Artists) fills the full height and
@@ -263,6 +326,16 @@ private fun MainScaffold(library: LibraryViewModel) {
                             library,
                             onOpenSmart = { navController.navigate(Routes.smartPlaylist(it)) },
                             onOpenUser = { navController.navigate(Routes.userPlaylist(it)) },
+                            modifier = m,
+                        )
+                    }
+                }
+
+                composable(Routes.RADIO) {
+                    BrowserChrome(TopDestination.RADIO.label, openDrawer, openSearch, openSettings, screenInsets) { m ->
+                        RadioScreen(
+                            radio,
+                            onOpenStation = { navController.navigate(Routes.NOW_PLAYING) { launchSingleTop = true } },
                             modifier = m,
                         )
                     }
@@ -322,8 +395,10 @@ private fun MainScaffold(library: LibraryViewModel) {
                     Box(nowPlayingInsets) {
                         NowPlayingScreen(
                             library = library,
+                            radio = radio,
                             onCollapse = { navController.popBackStack() },
                             onOpenQueue = { navController.navigate(Routes.QUEUE) { launchSingleTop = true } },
+                            onOpenEqualizer = { navController.navigate(Routes.EQUALIZER) },
                             // Keep Now Playing on the back stack so Back returns to it.
                             onGoToAlbum = { albumId -> navController.navigate(Routes.album(albumId)) },
                             onGoToArtist = { artistId -> navController.navigate(Routes.artist(artistId)) },
@@ -357,7 +432,16 @@ private fun MainScaffold(library: LibraryViewModel) {
                 }
                 composable(Routes.SETTINGS) {
                     Box(screenInsets) {
-                        SettingsScreen(library, onBack = { navController.popBackStack() })
+                        SettingsScreen(
+                            library,
+                            onBack = { navController.popBackStack() },
+                            onOpenEqualizer = { navController.navigate(Routes.EQUALIZER) },
+                        )
+                    }
+                }
+                composable(Routes.EQUALIZER) {
+                    Box(screenInsets) {
+                        EqualizerScreen(library, onBack = { navController.popBackStack() })
                     }
                 }
             }
@@ -375,11 +459,13 @@ private fun MainScaffold(library: LibraryViewModel) {
                 Box(Modifier.align(miniAlign).fillMaxWidth(miniWidth)) {
                     MiniPlayer(
                         song = currentSong,
+                        radio = radioDisplay,
                         isPlaying = isPlaying,
                         progress = if (durationMs > 0) positionMs.toFloat() / durationMs else 0f,
                         onClick = {
-                            // From the queue, replace it (rather than stacking another
-                            // Now Playing) so toggling the two never grows the stack.
+                            // Now Playing handles both music and radio — from the
+                            // queue, replace it (rather than stacking another Now
+                            // Playing) so toggling the two never grows the stack.
                             navController.navigate(Routes.NOW_PLAYING) {
                                 if (route == Routes.QUEUE) popUpTo(Routes.QUEUE) { inclusive = true }
                                 launchSingleTop = true
@@ -450,6 +536,17 @@ private fun BrowserChrome(
     ) { padding ->
         content(Modifier.padding(padding))
     }
+}
+
+/** Small caps-y label separating the drawer's Local and Streaming groups. */
+@Composable
+private fun DrawerSectionLabel(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 28.dp, top = 16.dp, bottom = 4.dp),
+    )
 }
 
 @Composable

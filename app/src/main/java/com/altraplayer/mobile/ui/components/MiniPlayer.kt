@@ -27,11 +27,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import android.net.Uri
 import com.altraplayer.mobile.data.model.Song
 
 /**
  * Compact playback bar shown above the bottom navigation whenever something is
- * loaded. Tap opens the full Now Playing screen.
+ * loaded. Tap opens the full Now Playing screen — or, while a [radio] station is
+ * streaming, that station's screen. Radio takes priority over [song] since the
+ * two share one player and a live stream has no library [Song].
  */
 @Composable
 fun MiniPlayer(
@@ -43,13 +46,18 @@ fun MiniPlayer(
     onNext: () -> Unit,
     onOpenQueue: () -> Unit,
     modifier: Modifier = Modifier,
+    radio: RadioDisplay? = null,
 ) {
     AnimatedVisibility(
-        visible = song != null,
+        visible = song != null || radio != null,
         enter = slideInVertically { it },
         exit = slideOutVertically { it },
     ) {
-        val current = song ?: return@AnimatedVisibility
+        // Resolve what to show: a radio stream (no Song) wins over library audio.
+        val artworkUri: Uri? = radio?.artworkUri ?: song?.artworkUri
+        val title: String = radio?.title ?: song?.title ?: return@AnimatedVisibility
+        val subtitle: String = radio?.subtitle ?: song?.artist ?: ""
+        val isRadio = radio != null
         Surface(
             tonalElevation = 3.dp,
             shadowElevation = 12.dp,
@@ -70,20 +78,20 @@ fun MiniPlayer(
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Artwork(current.artworkUri, modifier = Modifier.size(44.dp))
+                    Artwork(artworkUri, modifier = Modifier.size(44.dp))
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .padding(horizontal = 12.dp),
                     ) {
                         Text(
-                            current.title,
+                            title,
                             style = MaterialTheme.typography.titleSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            current.artist,
+                            subtitle,
                             style = MaterialTheme.typography.bodySmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -95,18 +103,31 @@ fun MiniPlayer(
                             contentDescription = if (isPlaying) "Pause" else "Play",
                         )
                     }
-                    IconButton(onClick = onNext) {
-                        Icon(Icons.Filled.SkipNext, contentDescription = "Next")
-                    }
-                    IconButton(onClick = onOpenQueue) {
-                        Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = "Play queue")
+                    // A live radio stream has no "next" or play queue — hide both.
+                    if (!isRadio) {
+                        IconButton(onClick = onNext) {
+                            Icon(Icons.Filled.SkipNext, contentDescription = "Next")
+                        }
+                        IconButton(onClick = onOpenQueue) {
+                            Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = "Play queue")
+                        }
                     }
                 }
-                LinearProgressIndicator(
-                    progress = { progress.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                // Radio streams are live (indeterminate length); no progress bar.
+                if (!isRadio) {
+                    LinearProgressIndicator(
+                        progress = { progress.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
     }
 }
+
+/** What the mini player shows while a radio station is streaming (no [Song]). */
+data class RadioDisplay(
+    val title: String,
+    val subtitle: String,
+    val artworkUri: Uri?,
+)

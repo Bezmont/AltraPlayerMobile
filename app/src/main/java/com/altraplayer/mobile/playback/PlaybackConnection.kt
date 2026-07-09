@@ -8,10 +8,13 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import androidx.media3.common.Metadata
+import androidx.media3.extractor.metadata.icy.IcyInfo
 import com.altraplayer.mobile.PlaybackService
 import com.altraplayer.mobile.data.MusicRepository
 import com.altraplayer.mobile.data.SettingsRepository
 import com.altraplayer.mobile.data.model.Song
+import com.altraplayer.mobile.data.radio.RadioStation
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import kotlinx.coroutines.CoroutineScope
@@ -20,8 +23,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 /**
@@ -78,7 +86,52 @@ class PlaybackConnection(
     private val _currentIndex = MutableStateFlow(0)
     val currentIndex = _currentIndex.asStateFlow()
 
+    // The station currently streaming, or null when playing library audio. Set by
+    // [playRadio] and cleared by [refreshState] as soon as the current media item
+    // is no longer a radio stream (e.g. the user starts a song).
+    private val _currentRadioStation = MutableStateFlow<RadioStation?>(null)
+    val currentRadioStation = _currentRadioStation.asStateFlow()
+
+    // Live track title parsed from the stream's ICY metadata ("Artist - Title").
+    private val _radioTrackTitle = MutableStateFlow<String?>(null)
+    val radioTrackTitle = _radioTrackTitle.asStateFlow()
+
+    // Equalizer state lives in PlaybackService (attached to the live audio
+    // session); this flattens its own StateFlow-of-a-StateFlow into one always-
+    // current flow the UI can collect directly.
+    val equalizerUiState: StateFlow<EqualizerUiState> =
+        PlaybackService.equalizerController
+            .flatMapLatest { it?.uiState ?: flowOf(EqualizerUiState()) }
+            .stateIn(scope, SharingStarted.WhileSubscribed(5000), EqualizerUiState())
+
+    // Number of items in the *local music* queue: the live player queue normally,
+    // or the snapshot preserved while radio plays. Drives the drawer's Local Queue
+    // entry (shown only when > 0).
+    private val _localQueueCount = MutableStateFlow(0)
+    val localQueueCount = _localQueueCount.asStateFlow()
+
+    // The music queue captured when radio took over the shared player, so
+    // [returnToLocalQueue] can restore exactly where the user left off.
+    private data class LocalQueueSnapshot(
+        val items: List<MediaItem>,
+        val index: Int,
+        val positionMs: Long,
+        val shuffle: Boolean,
+        val repeat: Int,
+    )
+    private var localQueueSnapshot: LocalQueueSnapshot? = null
+
     private val listener = object : Player.Listener {
+        override fun onMetadata(metadata: Metadata) {
+            // Only meaningful while a radio stream is current; ignore otherwise.
+            if (_currentRadioStation.value == null) return
+            for (i in 0 until metadata.length()) {
+                (metadata.get(i) as? IcyInfo)?.title?.takeIf { it.isNotBlank() }?.let {
+                    _radioTrackTitle.value = it
+                }
+            }
+        }
+
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             mediaItem?.mediaId?.toLongOrNull()?.let { songId ->
                 scope.launch(Dispatchers.IO) { repository.incrementPlayCount(songId) }
@@ -136,6 +189,8 @@ class PlaybackConnection(
     /** Persist current track, position, shuffle and repeat for resume-on-relaunch. */
     private fun persistPlaybackState() {
         val c = controller ?: return
+        // Radio isn't a resumable music queue; leave the last music state intact.
+        if (_currentRadioStation.value != null) return
         if (c.mediaItemCount == 0) return
         val index = c.currentMediaItemIndex.coerceAtLeast(0)
         val positionMs = c.currentPosition.coerceAtLeast(0)
@@ -154,6 +209,17 @@ class PlaybackConnection(
         // queue as not-playing so the button doesn't read as playing at the end.
         _isPlaying.value = c.playWhenReady && c.playbackState != Player.STATE_ENDED
         _currentMediaId.value = c.currentMediaItem?.mediaId
+        // Drop radio state the moment the current item stops being a radio stream
+        // (e.g. the user played a library song), so the UI reverts to music mode.
+        val isRadio = c.currentMediaItem?.mediaId?.startsWith(RADIO_ID_PREFIX) == true
+        if (!isRadio) {
+            _currentRadioStation.value = null
+            _radioTrackTitle.value = null
+            localQueueSnapshot = null
+        }
+        // The local music queue is the live player queue, unless radio has taken
+        // over the player — then it's the snapshot we set aside.
+        _localQueueCount.value = if (isRadio) (localQueueSnapshot?.items?.size ?: 0) else c.mediaItemCount
         _shuffleEnabled.value = c.shuffleModeEnabled
         _repeatMode.value = c.repeatMode
         _currentIndex.value = c.currentMediaItemIndex.coerceAtLeast(0)
@@ -185,6 +251,9 @@ class PlaybackConnection(
     }
 
     private fun persistQueue() {
+        // Don't let a radio stream (which produces no numeric ids) overwrite the
+        // saved music queue with an empty list — keep the last music queue on disk.
+        if (_currentRadioStation.value != null) return
         val ids = _queueMediaIds.value.mapNotNull { it.toLongOrNull() }
         scope.launch(Dispatchers.IO) { repository.saveQueue(ids) }
     }
@@ -199,6 +268,55 @@ class PlaybackConnection(
         c.prepare()
         c.play()
         _openNowPlaying.tryEmit(Unit)
+    }
+
+    /**
+     * Replace the queue with a single live radio [station] stream and play it.
+     * Unlike [playSongs] this does **not** emit [openNowPlaying] — the radio UI
+     * navigates to its own station screen explicitly. Turns shuffle off (a
+     * one-item stream has no order) and clears any ICY title until the stream
+     * reports one.
+     */
+    fun playRadio(station: RadioStation, streamUrl: String) {
+        val c = controller ?: return
+        // Preserve the current *music* queue (contents, track, position, modes) the
+        // first time radio takes over the shared player, so the user can return to
+        // it. Don't overwrite it when switching radio → radio.
+        val leavingMusic = c.currentMediaItem?.mediaId?.startsWith(RADIO_ID_PREFIX) != true
+        if (leavingMusic && c.mediaItemCount > 0) {
+            localQueueSnapshot = LocalQueueSnapshot(
+                items = (0 until c.mediaItemCount).map { c.getMediaItemAt(it) },
+                index = c.currentMediaItemIndex.coerceAtLeast(0),
+                positionMs = c.currentPosition.coerceAtLeast(0),
+                shuffle = c.shuffleModeEnabled,
+                repeat = c.repeatMode,
+            )
+        }
+        c.shuffleModeEnabled = false
+        c.repeatMode = Player.REPEAT_MODE_OFF
+        _radioTrackTitle.value = null
+        _currentRadioStation.value = station
+        c.setMediaItem(radioMediaItem(station, streamUrl))
+        c.prepare()
+        c.play()
+    }
+
+    /**
+     * Restore the music queue that was playing when radio took over, at the same
+     * track and position, and resume it. No-op if nothing was preserved. Used by
+     * the drawer's Local Queue entry to switch back from radio.
+     */
+    fun returnToLocalQueue() {
+        val c = controller ?: return
+        val snap = localQueueSnapshot ?: return
+        localQueueSnapshot = null
+        _currentRadioStation.value = null
+        _radioTrackTitle.value = null
+        c.setMediaItems(snap.items, snap.index, snap.positionMs)
+        c.shuffleModeEnabled = snap.shuffle
+        c.repeatMode = snap.repeat
+        c.prepare()
+        c.play()
     }
 
     /** Turn on shuffle and play [songs] from a random starting track. */
@@ -310,7 +428,47 @@ class PlaybackConnection(
             }
         }
     }
+
+    // --- Equalizer ---
+
+    fun setEqEnabled(enabled: Boolean) {
+        PlaybackService.equalizerController.value?.setEnabled(enabled)
+    }
+
+    fun setEqBandLevel(band: Int, levelMb: Int) {
+        PlaybackService.equalizerController.value?.setBandLevel(band, levelMb)
+    }
+
+    fun commitEqBandLevels() {
+        PlaybackService.equalizerController.value?.commitBandLevels()
+    }
+
+    fun useEqPreset(index: Int) {
+        PlaybackService.equalizerController.value?.usePreset(index)
+    }
 }
+
+/** Prefix marking a [MediaItem] as a live radio stream rather than a library song. */
+const val RADIO_ID_PREFIX = "radio:"
+
+/** Media id for a radio [station], e.g. `radio:soma:groovesalad`. */
+fun radioMediaId(station: RadioStation): String =
+    "$RADIO_ID_PREFIX${station.serviceId}:${station.id}"
+
+/** Build a live-stream [MediaItem] for a radio station (title + provider + artwork). */
+private fun radioMediaItem(station: RadioStation, streamUrl: String): MediaItem =
+    MediaItem.Builder()
+        .setMediaId(radioMediaId(station))
+        .setUri(streamUrl)
+        .setMediaMetadata(
+            MediaMetadata.Builder()
+                .setTitle(station.title)
+                .setStation(station.title)
+                .setArtist(com.altraplayer.mobile.data.radio.RadioService.fromId(station.serviceId).displayName)
+                .apply { station.imageUrl?.let { setArtworkUri(android.net.Uri.parse(it)) } }
+                .build(),
+        )
+        .build()
 
 /** Map a [Song] to a Media3 [MediaItem], carrying metadata + artwork. */
 fun Song.toMediaItem(): MediaItem =

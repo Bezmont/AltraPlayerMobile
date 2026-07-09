@@ -1,6 +1,7 @@
 package com.altraplayer.mobile
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -14,6 +15,7 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.altraplayer.mobile.playback.EqualizerController
 import com.altraplayer.mobile.playback.toMediaItem
 import com.altraplayer.mobile.remote.RemoteControlServer
 import com.google.common.util.concurrent.ListenableFuture
@@ -22,6 +24,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -49,6 +54,8 @@ class PlaybackService : MediaSessionService() {
     // The framework fires onAudioDevicesAdded once at registration with the
     // already-connected devices; ignore that so we only react to *new* ones.
     private var sawInitialDevices = false
+
+    private var equalizerController: EqualizerController? = null
 
     // --- Remote control ---
     private var player: ExoPlayer? = null
@@ -80,6 +87,25 @@ class PlaybackService : MediaSessionService() {
             .setCallback(sessionCallback)
             .build()
 
+        // Equalizer: `exo.audioSessionId` isn't reliably assigned right after
+        // construction, and in practice `AnalyticsListener.onAudioSessionIdChanged`
+        // doesn't reliably fire either (confirmed empirically — no event even
+        // after playback started) — so instead check `audioSessionId` on every
+        // regular player event, once real audio output exists. `attach()` is a
+        // cheap no-op once already attached to that exact session, so this is
+        // safe to call repeatedly.
+        val eq = EqualizerController(applicationContext.appContainer.settingsRepository, serviceScope)
+        equalizerController = eq
+        _equalizerController.value = eq
+        exo.addListener(object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                val sessionId = exo.audioSessionId
+                if (sessionId != C.AUDIO_SESSION_ID_UNSET) {
+                    eq.attach(sessionId)
+                }
+            }
+        })
+
         observeResumeSetting()
         registerHeadsetResume(exo)
 
@@ -87,6 +113,22 @@ class PlaybackService : MediaSessionService() {
         exo.addListener(remoteBroadcastListener)
         observeRemoteSetting(exo)
         mainHandler.postDelayed(positionTicker, POSITION_TICK_MS)
+    }
+
+    /**
+     * By default [MediaSessionService] stops itself here whenever nothing is
+     * actively playing (`pauseAllPlayersAndStopSelf()`) — reasonable in general,
+     * but it means swiping the app away while paused kills the process, taking
+     * [registerHeadsetResume]'s in-process [AudioDeviceCallback] with it (that's
+     * the *only* thing that can react to a bare "device connected" event with no
+     * button press — see the class doc on [onPlaybackResumption]). Overriding
+     * with an empty body — a pattern the Media3 docs call out as safe — keeps the
+     * service (and that callback) alive across a swipe-away, matching how older
+     * players like PlayerPro (which always show a notification, even paused)
+     * behave. Trade-off: a persistent low-priority notification/process even
+     * while idle, same as Spotify/YouTube Music.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
     }
 
     // --- Media resumption ---
@@ -289,15 +331,37 @@ class PlaybackService : MediaSessionService() {
                     // Devices already connected when the service started — don't
                     // spontaneously start playing on launch.
                     sawInitialDevices = true
+                    Log.d(TAG, "headset-resume: initial device snapshot, ignoring")
                     return
                 }
-                if (!resumeOnHeadsetConnect) return
-                if (addedDevices.none { it.isSink && isHeadphoneOutput(it.type) }) return
+                if (!resumeOnHeadsetConnect) {
+                    Log.d(TAG, "headset-resume: setting disabled, ignoring")
+                    return
+                }
+                if (addedDevices.none { it.isSink && isHeadphoneOutput(it.type) }) {
+                    Log.d(TAG, "headset-resume: added device(s) not a headphone output, ignoring")
+                    return
+                }
                 // Only resume if there's something loaded and we're not already
                 // set to play.
-                if (player.mediaItemCount > 0 && !player.playWhenReady) {
-                    player.play()
+                if (player.mediaItemCount == 0) {
+                    Log.d(TAG, "headset-resume: no media loaded, nothing to resume")
+                    return
                 }
+                if (player.playWhenReady) {
+                    Log.d(TAG, "headset-resume: already set to play, ignoring")
+                    return
+                }
+                // A live radio stream can drop into STATE_IDLE while paused (its
+                // buffered/live window goes stale, or a network hiccup errors it
+                // out) — something a paused local file essentially never does.
+                // play() alone won't recover from that; it needs a fresh prepare().
+                if (player.playbackState == Player.STATE_IDLE) {
+                    Log.d(TAG, "headset-resume: player idle, re-preparing before play")
+                    player.prepare()
+                }
+                Log.d(TAG, "headset-resume: resuming playback")
+                player.play()
             }
         }
         deviceCallback = callback
@@ -325,6 +389,9 @@ class PlaybackService : MediaSessionService() {
         deviceCallback?.let { audioManager?.unregisterAudioDeviceCallback(it) }
         deviceCallback = null
         audioManager = null
+        equalizerController?.release()
+        equalizerController = null
+        _equalizerController.value = null
         serviceScope.cancel()
         mediaSession?.run {
             player.release()
@@ -338,5 +405,12 @@ class PlaybackService : MediaSessionService() {
     companion object {
         private const val TAG = "PlaybackService"
         private const val POSITION_TICK_MS = 1000L
+
+        // Published as a same-process singleton (not a MediaSession custom
+        // command) since PlaybackService has no `android:process` in the
+        // manifest and runs in the app's default process alongside the UI. If
+        // that ever changes, this needs to become a session command instead.
+        private val _equalizerController = MutableStateFlow<EqualizerController?>(null)
+        val equalizerController: StateFlow<EqualizerController?> = _equalizerController.asStateFlow()
     }
 }
