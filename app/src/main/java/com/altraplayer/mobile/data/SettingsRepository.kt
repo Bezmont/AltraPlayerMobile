@@ -49,7 +49,7 @@ data class AppSettings(
     val remotePort: Int = 5000,
     /** 6-char pairing code a remote must send to authenticate ("" until generated). */
     val remoteToken: String = "",
-    /** Equalizer on/off — mirrored onto the live `Equalizer` on every attach. */
+    /** Equalizer on/off — loaded onto the in-app EQ processor when the service starts. */
     val eqEnabled: Boolean = false,
     /** Per-band levels in millibels, restored directly (never via preset index). */
     val eqBandLevels: List<Int> = emptyList(),

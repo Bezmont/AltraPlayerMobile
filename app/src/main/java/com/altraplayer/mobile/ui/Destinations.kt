@@ -24,10 +24,16 @@ object Routes {
     const val SETTINGS = "settings"
     const val EQUALIZER = "equalizer"
 
+    /** Lyrics for a specific song, or (with the default id) whatever is playing. */
+    const val LYRICS = "lyrics?songId={songId}"
+    const val LYRICS_FOLLOW_PLAYBACK = -1L
+
     const val ALBUM_DETAIL = "album/{albumId}"
     const val ARTIST_DETAIL = "artist/{artistId}"
     const val GENRE_DETAIL = "genre/{genreId}"
     const val PLAYLIST_DETAIL = "playlist/{key}"
+
+    fun lyrics(songId: Long = LYRICS_FOLLOW_PLAYBACK) = "lyrics?songId=$songId"
 
     fun album(id: Long) = "album/$id"
     fun artist(id: Long) = "artist/$id"

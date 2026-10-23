@@ -12,8 +12,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -35,6 +37,10 @@ import com.altraplayer.mobile.data.model.Song
  * loaded. Tap opens the full Now Playing screen — or, while a [radio] station is
  * streaming, that station's screen. Radio takes priority over [song] since the
  * two share one player and a live stream has no library [Song].
+ *
+ * [onSwitchToRadio] / [onReturnToLocalQueue] hop between the two modes; pass null
+ * for whichever isn't available (nothing to resume / no preserved queue) and its
+ * button is omitted. The title/subtitle shrink to fit whatever buttons show.
  */
 @Composable
 fun MiniPlayer(
@@ -47,6 +53,8 @@ fun MiniPlayer(
     onOpenQueue: () -> Unit,
     modifier: Modifier = Modifier,
     radio: RadioDisplay? = null,
+    onSwitchToRadio: (() -> Unit)? = null,
+    onReturnToLocalQueue: (() -> Unit)? = null,
 ) {
     AnimatedVisibility(
         visible = song != null || radio != null,
@@ -110,6 +118,17 @@ fun MiniPlayer(
                         }
                         IconButton(onClick = onOpenQueue) {
                             Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = "Play queue")
+                        }
+                        onSwitchToRadio?.let { switch ->
+                            IconButton(onClick = switch) {
+                                Icon(Icons.Filled.Radio, contentDescription = "Radio")
+                            }
+                        }
+                    } else {
+                        onReturnToLocalQueue?.let { back ->
+                            IconButton(onClick = back) {
+                                Icon(Icons.Filled.LibraryMusic, contentDescription = "Local queue")
+                            }
                         }
                     }
                 }

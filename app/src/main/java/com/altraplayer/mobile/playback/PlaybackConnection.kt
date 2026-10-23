@@ -8,12 +8,12 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
-import androidx.media3.common.Metadata
-import androidx.media3.extractor.metadata.icy.IcyInfo
 import com.altraplayer.mobile.PlaybackService
 import com.altraplayer.mobile.data.MusicRepository
 import com.altraplayer.mobile.data.SettingsRepository
 import com.altraplayer.mobile.data.model.Song
+import com.altraplayer.mobile.data.radio.RadioRepository
+import com.altraplayer.mobile.data.radio.RadioService
 import com.altraplayer.mobile.data.radio.RadioStation
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
@@ -42,6 +42,7 @@ class PlaybackConnection(
     private val context: Context,
     private val repository: MusicRepository,
     private val settings: SettingsRepository,
+    private val radioRepository: RadioRepository,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -50,6 +51,18 @@ class PlaybackConnection(
 
     private val _isConnected = MutableStateFlow(false)
     val isConnected = _isConnected.asStateFlow()
+
+    // False until startup hydration has settled: the controller is connected, the
+    // first library scan has finished, and the saved queue has been put back on
+    // the player (or found to be absent). Screens that render the queue show a
+    // loading state until then instead of briefly rendering an empty player.
+    // Never goes back to false.
+    private val _isRestored = MutableStateFlow(false)
+    val isRestored = _isRestored.asStateFlow()
+
+    // A restore requested by a scan that finished before the controller connected;
+    // run as soon as it does.
+    private var pendingRestore: Map<Long, Song>? = null
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying = _isPlaying.asStateFlow()
@@ -96,6 +109,14 @@ class PlaybackConnection(
     private val _radioTrackTitle = MutableStateFlow<String?>(null)
     val radioTrackTitle = _radioTrackTitle.asStateFlow()
 
+    // True when radio mode was entered (e.g. via the remote's pick-nothing
+    // "playtype" toggle, see [enterRadioMode]) but there was no last-played
+    // station to resume — Now Playing shows a "No station loaded" placeholder
+    // until the user either picks a station from the Radio browser or exits
+    // back to library via [exitRadioMode].
+    private val _radioNoStationLoaded = MutableStateFlow(false)
+    val radioNoStationLoaded = _radioNoStationLoaded.asStateFlow()
+
     // Equalizer state lives in PlaybackService (attached to the live audio
     // session); this flattens its own StateFlow-of-a-StateFlow into one always-
     // current flow the UI can collect directly.
@@ -121,29 +142,35 @@ class PlaybackConnection(
     )
     private var localQueueSnapshot: LocalQueueSnapshot? = null
 
-    private val listener = object : Player.Listener {
-        override fun onMetadata(metadata: Metadata) {
-            // Only meaningful while a radio stream is current; ignore otherwise.
-            if (_currentRadioStation.value == null) return
-            for (i in 0 until metadata.length()) {
-                (metadata.get(i) as? IcyInfo)?.title?.takeIf { it.isNotBlank() }?.let {
-                    _radioTrackTitle.value = it
-                }
+    // Whether there is a last-played station [enterRadioMode] could resume — i.e.
+    // whether it's worth offering a "switch to radio" button while music plays.
+    private val _hasRadioStationToResume = MutableStateFlow(false)
+    val hasRadioStationToResume = _hasRadioStationToResume.asStateFlow()
+
+    init {
+        // The live ICY title comes from PlaybackService's own player listener:
+        // `onMetadata` is not forwarded to a MediaController, so listening for it
+        // here would only ever report the title the stream started with.
+        scope.launch {
+            PlaybackService.icyTitle.collect { title ->
+                if (_currentRadioStation.value != null) _radioTrackTitle.value = title
             }
         }
+        scope.launch {
+            _hasRadioStationToResume.value = settings.loadLastRadioStation() != null
+        }
+    }
 
+    private val listener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             mediaItem?.mediaId?.toLongOrNull()?.let { songId ->
                 scope.launch(Dispatchers.IO) { repository.incrementPlayCount(songId) }
             }
             refreshState()
-            // Remember which track is current so a relaunch resumes here.
-            persistPlaybackState()
         }
 
         override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
             refreshState()
-            persistQueue()
         }
 
         override fun onEvents(player: Player, events: Player.Events) {
@@ -164,13 +191,18 @@ class PlaybackConnection(
                 _isConnected.value = true
                 refreshState()
                 startPositionLoop()
+                pendingRestore?.let {
+                    pendingRestore = null
+                    restoreQueueIfEmpty(it)
+                }
             },
             MoreExecutors.directExecutor(),
         )
     }
 
-    private var persistTick = 0
-
+    // Persisting the queue and resume point is done by PlaybackService on the
+    // real player, not here: this controller only exists while the UI has been
+    // opened, so playback started from Bluetooth with no UI went unsaved.
     private fun startPositionLoop() {
         scope.launch {
             while (_isConnected.value) {
@@ -178,26 +210,8 @@ class PlaybackConnection(
                     _positionMs.value = c.currentPosition.coerceAtLeast(0)
                     _durationMs.value = c.duration.coerceAtLeast(0)
                 }
-                // Checkpoint playback state every ~3s so a relaunch (or a kill we
-                // don't get notified of) resumes close to where we were.
-                if (++persistTick % 6 == 0) persistPlaybackState()
                 delay(500)
             }
-        }
-    }
-
-    /** Persist current track, position, shuffle and repeat for resume-on-relaunch. */
-    private fun persistPlaybackState() {
-        val c = controller ?: return
-        // Radio isn't a resumable music queue; leave the last music state intact.
-        if (_currentRadioStation.value != null) return
-        if (c.mediaItemCount == 0) return
-        val index = c.currentMediaItemIndex.coerceAtLeast(0)
-        val positionMs = c.currentPosition.coerceAtLeast(0)
-        val shuffle = c.shuffleModeEnabled
-        val repeat = c.repeatMode
-        scope.launch(Dispatchers.IO) {
-            settings.savePlaybackState(index, positionMs, shuffle, repeat)
         }
     }
 
@@ -207,7 +221,12 @@ class PlaybackConnection(
         // the momentary isPlaying — which dips to false while the next track
         // buffers, flashing the icon on every track change. Treat a finished
         // queue as not-playing so the button doesn't read as playing at the end.
-        _isPlaying.value = c.playWhenReady && c.playbackState != Player.STATE_ENDED
+        // STATE_IDLE also reads as not-playing: it's what an unrecovered player
+        // error leaves behind, and playWhenReady alone would otherwise still
+        // claim "playing" while nothing is actually loaded.
+        _isPlaying.value = c.playWhenReady &&
+            c.playbackState != Player.STATE_ENDED &&
+            c.playbackState != Player.STATE_IDLE
         _currentMediaId.value = c.currentMediaItem?.mediaId
         // Drop radio state the moment the current item stops being a radio stream
         // (e.g. the user played a library song), so the UI reverts to music mode.
@@ -250,20 +269,13 @@ class PlaybackConnection(
         }
     }
 
-    private fun persistQueue() {
-        // Don't let a radio stream (which produces no numeric ids) overwrite the
-        // saved music queue with an empty list — keep the last music queue on disk.
-        if (_currentRadioStation.value != null) return
-        val ids = _queueMediaIds.value.mapNotNull { it.toLongOrNull() }
-        scope.launch(Dispatchers.IO) { repository.saveQueue(ids) }
-    }
-
     // --- Commands ---
 
     /** Replace the queue with [songs] and start playing at [startIndex]. */
     fun playSongs(songs: List<Song>, startIndex: Int) {
         val c = controller ?: return
         if (songs.isEmpty()) return
+        _radioNoStationLoaded.value = false
         c.setMediaItems(songs.map { it.toMediaItem() }, startIndex.coerceIn(0, songs.lastIndex), 0L)
         c.prepare()
         c.play()
@@ -279,6 +291,7 @@ class PlaybackConnection(
      */
     fun playRadio(station: RadioStation, streamUrl: String) {
         val c = controller ?: return
+        _radioNoStationLoaded.value = false
         // Preserve the current *music* queue (contents, track, position, modes) the
         // first time radio takes over the shared player, so the user can return to
         // it. Don't overwrite it when switching radio → radio.
@@ -296,6 +309,7 @@ class PlaybackConnection(
         c.repeatMode = Player.REPEAT_MODE_OFF
         _radioTrackTitle.value = null
         _currentRadioStation.value = station
+        _hasRadioStationToResume.value = true
         c.setMediaItem(radioMediaItem(station, streamUrl))
         c.prepare()
         c.play()
@@ -319,10 +333,53 @@ class PlaybackConnection(
         c.play()
     }
 
+    /**
+     * Enter radio mode without picking a station — resumes the last-played
+     * station (mirroring [com.altraplayer.mobile.ui.RadioViewModel.resumeLastStation]),
+     * or shows a "No station loaded" placeholder if there is none or it fails to
+     * resolve. Used by the remote control's two-way, pick-nothing "playtype"
+     * command; there is no in-app UI entry point for this (the Radio browser's
+     * station list is how the app itself picks a station).
+     */
+    fun enterRadioMode(onSettled: () -> Unit = {}) {
+        if (_currentRadioStation.value != null || _radioNoStationLoaded.value) {
+            onSettled()
+            return
+        }
+        scope.launch {
+            val last = settings.loadLastRadioStation()
+            val station = last?.let { (serviceId, stationId) ->
+                radioRepository.stations(RadioService.fromId(serviceId)).firstOrNull { it.id == stationId }
+            }
+            val url = station?.let { radioRepository.resolveStream(it) }
+            if (station != null && url != null) {
+                playRadio(station.copy(streamUrl = url), url)
+            } else {
+                controller?.pause()
+                _radioNoStationLoaded.value = true
+            }
+            onSettled()
+        }
+    }
+
+    /**
+     * Leave radio mode, whether a station is actually streaming or the
+     * "No station loaded" placeholder is showing — the counterpart to
+     * [enterRadioMode] for the remote's "playtype" command.
+     */
+    fun exitRadioMode() {
+        if (_currentRadioStation.value != null) {
+            returnToLocalQueue()
+        } else if (_radioNoStationLoaded.value) {
+            _radioNoStationLoaded.value = false
+        }
+    }
+
     /** Turn on shuffle and play [songs] from a random starting track. */
     fun shufflePlay(songs: List<Song>) {
         val c = controller ?: return
         if (songs.isEmpty()) return
+        _radioNoStationLoaded.value = false
         c.shuffleModeEnabled = true
         val start = songs.indices.random()
         c.setMediaItems(songs.map { it.toMediaItem() }, start, 0L)
@@ -334,6 +391,9 @@ class PlaybackConnection(
     fun playNext(songs: List<Song>) {
         val c = controller ?: return
         if (songs.isEmpty()) return
+        // "Play next" inserts right after the current track in linear order; with shuffle on
+        // the shuffled order wouldn't play them next, so turn shuffle off first.
+        if (c.shuffleModeEnabled) c.shuffleModeEnabled = false
         val insertIndex = (c.currentMediaItemIndex + 1).coerceIn(0, c.mediaItemCount)
         c.addMediaItems(insertIndex, songs.map { it.toMediaItem() })
         if (c.mediaItemCount == songs.size) {
@@ -367,16 +427,15 @@ class PlaybackConnection(
         _positionMs.value = ms
     }
 
-    fun playIndex(index: Int) {
+    fun playIndex(index: Int, play: Boolean = true) {
         val c = controller ?: return
         c.seekToDefaultPosition(index)
-        c.play()
+        if (play) c.play()
     }
 
     fun toggleShuffle() {
         val c = controller ?: return
         c.shuffleModeEnabled = !c.shuffleModeEnabled
-        persistPlaybackState()
     }
 
     /** OFF -> ALL -> ONE -> OFF */
@@ -387,7 +446,6 @@ class PlaybackConnection(
             Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
             else -> Player.REPEAT_MODE_OFF
         }
-        persistPlaybackState()
     }
 
     fun moveQueueItem(from: Int, to: Int) {
@@ -408,23 +466,38 @@ class PlaybackConnection(
 
     /** After the library is loaded, rebuild the persisted queue if idle. */
     fun restoreQueueIfEmpty(songsById: Map<Long, Song>) {
-        val c = controller ?: return
-        if (c.mediaItemCount > 0) return
+        val c = controller
+        if (c == null) {
+            // The scan beat the controller connection; restore once connected
+            // rather than dropping the saved queue.
+            pendingRestore = songsById
+            return
+        }
+        if (c.mediaItemCount > 0) {
+            _isRestored.value = true
+            return
+        }
         scope.launch {
-            val savedIds = repository.loadQueue()
-            val songs = savedIds.mapNotNull { songsById[it] }
-            if (songs.isNotEmpty()) {
-                // Resume on the track/position and with the shuffle+repeat the
-                // user left off with.
-                val saved = settings.loadPlaybackState()
-                val startIndex = (saved?.index ?: 0).coerceIn(0, songs.lastIndex)
-                val startPositionMs = saved?.positionMs ?: 0L
-                c.setMediaItems(songs.map { it.toMediaItem() }, startIndex, startPositionMs)
-                c.shuffleModeEnabled = saved?.shuffle ?: false
-                c.repeatMode = saved?.repeatMode ?: Player.REPEAT_MODE_OFF
-                c.prepare()
-                // Restored paused; the user left off here.
-                refreshState()
+            try {
+                val savedIds = repository.loadQueue()
+                val songs = savedIds.mapNotNull { songsById[it] }
+                if (songs.isNotEmpty()) {
+                    // Resume on the track/position and with the shuffle+repeat the
+                    // user left off with.
+                    val saved = settings.loadPlaybackState()
+                    val startIndex = (saved?.index ?: 0).coerceIn(0, songs.lastIndex)
+                    val startPositionMs = saved?.positionMs ?: 0L
+                    c.setMediaItems(songs.map { it.toMediaItem() }, startIndex, startPositionMs)
+                    c.shuffleModeEnabled = saved?.shuffle ?: false
+                    c.repeatMode = saved?.repeatMode ?: Player.REPEAT_MODE_OFF
+                    c.prepare()
+                    // Restored paused; the user left off here.
+                    refreshState()
+                }
+            } finally {
+                // Set only after refreshState has published the restored queue, so
+                // no frame sees "restored" alongside a still-empty queue.
+                _isRestored.value = true
             }
         }
     }

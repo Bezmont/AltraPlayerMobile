@@ -1,8 +1,15 @@
 package com.altraplayer.mobile.ui.radio
 
+import android.content.res.Configuration
 import android.net.Uri
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.basicMarquee
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -32,21 +39,31 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.altraplayer.mobile.data.radio.RadioService
 import com.altraplayer.mobile.data.radio.RadioStation
 import com.altraplayer.mobile.ui.LocalPlayback
 import com.altraplayer.mobile.ui.RadioViewModel
+import com.altraplayer.mobile.ui.MiniPlayerBarHeight
+import com.altraplayer.mobile.ui.components.Artwork
 import com.altraplayer.mobile.ui.components.MediaRow
 
 /**
- * The Radio browser: a provider selector on top and the selected provider's
- * station list below (same single-column layout in both orientations — Now
- * Playing, not this screen, is where a station's now-playing view lives).
- * Tapping a station starts it streaming and opens Now Playing via
- * [onOpenStation].
+ * The Radio browser. Portrait is a single column — a provider selector on top,
+ * the station list below — and tapping a station starts it streaming and opens
+ * Now Playing via [onOpenStation].
+ *
+ * Landscape is two-pane: the same list on the left, the streaming station's
+ * artwork/title/now-playing on the right (above the mini player, which the
+ * scaffold confines to that column). A tap there only switches stations without
+ * leaving the browser — the mini player is the way into full-screen Now Playing.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun RadioScreen(
     radio: RadioViewModel,
@@ -60,6 +77,13 @@ fun RadioScreen(
     val favorites by radio.favorites.collectAsStateWithLifecycle()
     val playback = LocalPlayback.current
     val currentStation by playback.currentRadioStation.collectAsStateWithLifecycle()
+    val radioTrackTitle by playback.radioTrackTitle.collectAsStateWithLifecycle()
+    // Anything loaded (station or library track) means the mini player is showing.
+    val currentMediaId by playback.currentMediaId.collectAsStateWithLifecycle()
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    // Landscape shows the station right here in the second pane, so a tap plays
+    // it and stays put; portrait has nowhere to show it but Now Playing.
+    val openStation: (RadioStation) -> Unit = { station -> if (!landscape) onOpenStation(station) }
 
     // Load the directory once when the browser first appears, then resume the last
     // station played (unless one is already streaming).
@@ -71,10 +95,13 @@ fun RadioScreen(
     // Single-station providers (KEXP, Classical KING) start playing as soon as
     // they're selected, so open Now Playing the same way a station tap would.
     LaunchedEffect(Unit) {
-        radio.autoOpenStation.collect { station -> onOpenStation(station) }
+        radio.autoOpenStation.collect { station -> openStation(station) }
     }
 
-    Column(modifier.fillMaxSize()) {
+    // The provider selector + station list: the whole screen in portrait, the
+    // left pane in landscape.
+    val browser: @Composable (Modifier) -> Unit = { browserModifier ->
+    Column(browserModifier.fillMaxSize()) {
         ServiceSelector(
             services = radio.services,
             selected = selectedService,
@@ -108,17 +135,84 @@ fun RadioScreen(
                         sectionHeader("Favorites")
                         stationRows(favStations, favorites, currentStation?.id, radio) { station ->
                             radio.play(station)
-                            onOpenStation(station)
+                            openStation(station)
                         }
                         sectionHeader("All stations")
                     }
                     stationRows(otherStations, favorites, currentStation?.id, radio) { station ->
                         radio.play(station)
-                        onOpenStation(station)
+                        openStation(station)
                     }
                 }
             }
         }
+    }
+    }
+
+    if (!landscape) {
+        browser(modifier)
+    } else {
+        // Two-pane: list on the left, the streaming station on the right. The
+        // mini player overlays the right column (see MainScaffold), so only that
+        // pane reserves its height.
+        val miniReserve = if (currentMediaId != null) MiniPlayerBarHeight else 0.dp
+        Row(modifier.fillMaxSize()) {
+            browser(Modifier.weight(1f).fillMaxHeight())
+            Box(Modifier.weight(1f).fillMaxHeight().padding(bottom = miniReserve)) {
+                CurrentStationPane(currentStation, radioTrackTitle)
+            }
+        }
+    }
+}
+
+/**
+ * Right pane of the landscape browser: the station currently streaming — its
+ * artwork, title and live track — or a prompt when nothing is playing yet.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun CurrentStationPane(station: RadioStation?, trackTitle: String?) {
+    if (station == null) {
+        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+            Text(
+                "Pick a station to start listening.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        return
+    }
+    Column(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Artwork(
+            uri = station.imageUrl?.let { Uri.parse(it) },
+            modifier = Modifier.fillMaxWidth(0.7f).aspectRatio(1f),
+        )
+        Text(
+            station.title,
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().padding(top = 16.dp).basicMarquee(),
+        )
+        // Same fallback chain as Now Playing: the live ICY title, then whatever
+        // the provider last reported, then just the service name.
+        Text(
+            trackTitle?.takeIf { it.isNotBlank() }
+                ?: station.lastPlaying?.takeIf { it.isNotBlank() }
+                ?: RadioService.fromId(station.serviceId).displayName,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp).basicMarquee(),
+        )
     }
 }
 

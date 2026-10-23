@@ -1,6 +1,7 @@
 package com.altraplayer.mobile.ui.components
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,13 +39,16 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.altraplayer.mobile.data.model.Song
 import com.altraplayer.mobile.ui.LibraryViewModel
+import com.altraplayer.mobile.ui.LocalOpenLyrics
 import com.altraplayer.mobile.ui.LocalPlayback
 import com.altraplayer.mobile.ui.formatDuration
+import com.altraplayer.mobile.ui.lyrics.LyricsMenuItem
 
 /**
  * A scrollable list of songs with tap-to-play and a per-row overflow menu
- * (Play next, Add to queue, Add to playlist, Favorite). Tapping a row plays the
- * whole [songs] list starting at that position.
+ * (Play next, Add to queue, Add to playlist, Favorite, Lyrics) — reachable from
+ * the trailing button or a long-press on the row. Tapping a row plays the whole
+ * [songs] list starting at that position.
  */
 @Composable
 fun SongList(
@@ -131,6 +135,7 @@ fun SongList(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SongRow(
     song: Song,
@@ -143,6 +148,7 @@ fun SongRow(
     onToggleFavorite: () -> Unit,
     onRemove: (() -> Unit)? = null,
 ) {
+    val openLyrics = LocalOpenLyrics.current
     var menuOpen by remember { mutableStateOf(false) }
     val titleColor =
         if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
@@ -207,6 +213,7 @@ fun SongRow(
                             },
                             onClick = { menuOpen = false; onToggleFavorite() },
                         )
+                        LyricsMenuItem(song) { menuOpen = false; openLyrics(song.id) }
                         if (onRemove != null) {
                             DropdownMenuItem(
                                 text = { Text("Remove") },
@@ -224,6 +231,11 @@ fun SongRow(
         } else {
             ListItemDefaults.colors()
         },
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+        // Long-press opens the same overflow menu the trailing button does, so
+        // the row's actions (Lyrics included) are reachable without aiming at it.
+        modifier = Modifier.fillMaxWidth().combinedClickable(
+            onClick = onClick,
+            onLongClick = { menuOpen = true },
+        ),
     )
 }

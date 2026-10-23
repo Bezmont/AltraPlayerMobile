@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Arrangement
@@ -29,10 +30,12 @@ import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Lyrics
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
@@ -43,6 +46,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
@@ -61,6 +65,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
@@ -78,6 +83,8 @@ import com.altraplayer.mobile.ui.LocalPlayback
 import com.altraplayer.mobile.ui.RadioViewModel
 import com.altraplayer.mobile.ui.components.Artwork
 import com.altraplayer.mobile.ui.formatDuration
+import com.altraplayer.mobile.ui.lyrics.LyricsState
+import com.altraplayer.mobile.ui.lyrics.rememberLyrics
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
 import kotlin.math.abs
@@ -90,6 +97,7 @@ fun NowPlayingScreen(
     onCollapse: () -> Unit,
     onOpenQueue: () -> Unit,
     onOpenEqualizer: () -> Unit,
+    onOpenLyrics: () -> Unit,
     onGoToAlbum: (Long) -> Unit,
     onGoToArtist: (Long) -> Unit,
     modifier: Modifier = Modifier,
@@ -103,7 +111,13 @@ fun NowPlayingScreen(
     // transport instead of `song` (which stays null for a radio media id).
     val currentRadioStation by playback.currentRadioStation.collectAsStateWithLifecycle()
     val radioTrackTitle by playback.radioTrackTitle.collectAsStateWithLifecycle()
-    val isRadio = currentRadioStation != null
+    // Radio mode can be active with nothing actually streaming — entered via the
+    // remote's pick-nothing "playtype" toggle when there's no last-played station
+    // to resume (see PlaybackConnection.enterRadioMode). Treat it as radio for
+    // layout purposes, but show a placeholder instead of station chrome.
+    val radioNoStationLoaded by playback.radioNoStationLoaded.collectAsStateWithLifecycle()
+    val isRadio = currentRadioStation != null || radioNoStationLoaded
+    val noStationLoaded = isRadio && currentRadioStation == null
     val supportsHistory = currentRadioStation?.let { RadioService.fromId(it.serviceId).supportsHistory } ?: false
 
     var showHistory by remember(currentRadioStation?.id) { mutableStateOf(false) }
@@ -136,9 +150,34 @@ fun NowPlayingScreen(
     val queueIds by playback.queueMediaIds.collectAsStateWithLifecycle()
     val currentIndex by playback.currentIndex.collectAsStateWithLifecycle()
     val playbackOrder by playback.playbackOrder.collectAsStateWithLifecycle()
+    // Cross-mode switching: the preserved music queue to go back to while radio
+    // streams, and whether there's a station worth going (back) to while it doesn't.
+    val localQueueCount by playback.localQueueCount.collectAsStateWithLifecycle()
+    val hasRadioStationToResume by playback.hasRadioStationToResume.collectAsStateWithLifecycle()
 
     val song = remember(currentMediaId, songsById) {
         currentMediaId?.toLongOrNull()?.let { songsById[it] }
+    }
+
+    // While the app is resuming into Now Playing before playback state has
+    // hydrated — e.g. it was cold-started by a Bluetooth "play", so the
+    // MediaController is still reconnecting and/or the library scan that resolves
+    // the current media id to a Song hasn't finished, or the saved queue hasn't
+    // been put back on the player yet — show a loading screen rather than a
+    // half-populated "Nothing playing" UI that flickers into the real track a
+    // moment later. Radio needs no library lookup, so it's exempt; once restore
+    // has settled and no scan is running, a still-null song means the queue is
+    // genuinely empty and falls through to the normal "Nothing playing" render.
+    val isRestored by playback.isRestored.collectAsStateWithLifecycle()
+    val libraryLoading by library.isLoading.collectAsStateWithLifecycle()
+    if (!isRadio && song == null && (!isRestored || libraryLoading)) {
+        Box(
+            modifier = modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface),
+            contentAlignment = Alignment.Center,
+        ) {
+            CircularProgressIndicator()
+        }
+        return
     }
 
     // The songs behind the swipeable artwork pager, laid out in *playback*
@@ -156,14 +195,15 @@ fun NowPlayingScreen(
         orderedSongs.size.coerceAtLeast(1)
     }
 
-    // Committing a swipe (settling on a new page) plays that track. Drop the
+    // Committing a swipe (settling on a new page) moves to that track. Drop the
     // initial settled value (the page we opened on) so only real swipes — not
-    // the first layout — can drive playback.
+    // the first layout — can drive playback. If the player is stopped/paused,
+    // swiping selects the track without starting playback.
     LaunchedEffect(pagerState, playbackOrder) {
         snapshotFlow { pagerState.settledPage }.drop(1).collect { page ->
             val timelineIndex = playbackOrder.getOrNull(page)
             if (timelineIndex != null && timelineIndex != currentIndex) {
-                playback.playIndex(timelineIndex)
+                playback.playIndex(timelineIndex, play = playback.isPlaying.value)
             }
         }
     }
@@ -181,6 +221,10 @@ fun NowPlayingScreen(
         }
     }
     val isFavorite = song?.id in favorites
+
+    // Only offer lyrics once the file has been checked and found to have some.
+    // Radio has no file to read, so it's never asked about.
+    val hasLyrics = rememberLyrics(if (isRadio) null else song) is LyricsState.Found
 
     val fallback = MaterialTheme.colorScheme.surface
     val dominant = rememberDominantColor(
@@ -235,6 +279,14 @@ fun NowPlayingScreen(
                 // (see the layout assembly below) instead of replacing artwork.
                 if (showHistory && supportsHistory && !landscape) {
                     RadioHistoryList(history, loadingHistory, onBackdrop, modifier = Modifier.fillMaxSize())
+                } else if (noStationLoaded) {
+                    // No live stream to double-tap play/pause — just the fallback
+                    // note icon (Artwork(uri = null)) with no gesture handling.
+                    Artwork(
+                        uri = null,
+                        modifier = Modifier.fillMaxWidth().aspectRatio(1f),
+                        shape = RectangleShape,
+                    )
                 } else {
                     Artwork(
                         uri = currentRadioStation?.imageUrl?.let { Uri.parse(it) },
@@ -242,7 +294,7 @@ fun NowPlayingScreen(
                             .pointerInput(Unit) {
                                 detectTapGestures(onDoubleTap = { playback.togglePlayPause() })
                             },
-                        shape = MaterialTheme.shapes.large,
+                        shape = RectangleShape,
                     )
                 }
             } else {
@@ -263,7 +315,7 @@ fun NowPlayingScreen(
                     Artwork(
                         uri = song?.artworkUri,
                         modifier = Modifier.fillMaxWidth().aspectRatio(1f).then(artGestures),
-                        shape = MaterialTheme.shapes.large,
+                        shape = RectangleShape,
                     )
                 } else {
                     HorizontalPager(
@@ -274,7 +326,7 @@ fun NowPlayingScreen(
                         Artwork(
                             uri = orderedSongs.getOrNull(page)?.artworkUri,
                             modifier = Modifier.fillMaxWidth().aspectRatio(1f).then(artGestures),
-                            shape = MaterialTheme.shapes.large,
+                            shape = RectangleShape,
                         )
                     }
                 }
@@ -286,7 +338,11 @@ fun NowPlayingScreen(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = if (isRadio) currentRadioStation?.title ?: "" else song?.title ?: "Nothing playing",
+                    text = when {
+                        noStationLoaded -> "Radio"
+                        isRadio -> currentRadioStation?.title ?: ""
+                        else -> song?.title ?: "Nothing playing"
+                    },
                     style = if (landscape) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = onBackdrop,
@@ -295,7 +351,9 @@ fun NowPlayingScreen(
                     modifier = Modifier.fillMaxWidth().basicMarquee(),
                 )
                 Text(
-                    text = if (isRadio) {
+                    text = if (noStationLoaded) {
+                        "No station loaded"
+                    } else if (isRadio) {
                         // Prefer the live ICY title; fall back to the provider's
                         // last-playing text, then the newest history entry (for
                         // providers that have one), then just the service name.
@@ -373,13 +431,17 @@ fun NowPlayingScreen(
                     Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous", tint = onBackdrop, modifier = Modifier.size(40.dp))
                 }
             }
-            IconButton(onClick = { playback.togglePlayPause() }, modifier = Modifier.size(76.dp)) {
-                Icon(
-                    if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                    contentDescription = if (isPlaying) "Pause" else "Play",
-                    tint = onBackdrop,
-                    modifier = Modifier.size(64.dp),
-                )
+            // Nothing loaded to toggle — the play/pause button would otherwise
+            // silently resume whatever local queue is paused underneath.
+            if (!noStationLoaded) {
+                IconButton(onClick = { playback.togglePlayPause() }, modifier = Modifier.size(76.dp)) {
+                    Icon(
+                        if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause" else "Play",
+                        tint = onBackdrop,
+                        modifier = Modifier.size(64.dp),
+                    )
+                }
             }
             if (!isRadio) {
                 IconButton(onClick = { playback.next() }, modifier = Modifier.size(56.dp)) {
@@ -390,16 +452,36 @@ fun NowPlayingScreen(
     }
 
     val secondary: @Composable () -> Unit = {
-        if (isRadio) {
-            if (supportsHistory) {
-                Row(
-                    Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    horizontalArrangement = Arrangement.Center,
-                ) {
+        if (noStationLoaded) {
+            // The only way in is the remote's pick-nothing "playtype" command;
+            // give the user an explicit way back out within the app too.
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                TextButton(onClick = { playback.exitRadioMode() }) {
+                    Text("Back to Library", color = onBackdrop)
+                }
+            }
+        } else if (isRadio) {
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                if (supportsHistory) {
                     TextButton(onClick = { showHistory = !showHistory }) {
                         Icon(Icons.Filled.History, contentDescription = null, tint = onBackdrop)
                         Spacer(Modifier.size(8.dp))
                         Text(if (showHistory) "Now Playing" else "Play History", color = onBackdrop)
+                    }
+                }
+                // Back to the music queue radio took the player from — only when
+                // one was preserved to return to.
+                if (localQueueCount > 0) {
+                    TextButton(onClick = { playback.returnToLocalQueue() }) {
+                        Icon(Icons.Filled.LibraryMusic, contentDescription = null, tint = onBackdrop)
+                        Spacer(Modifier.size(8.dp))
+                        Text("Local Queue", color = onBackdrop)
                     }
                 }
             }
@@ -409,12 +491,23 @@ fun NowPlayingScreen(
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
                 val activeTint = MaterialTheme.colorScheme.primary
-                IconButton(onClick = { playback.toggleShuffle() }) {
-                    Icon(
-                        Icons.Filled.Shuffle,
-                        contentDescription = "Shuffle",
-                        tint = if (shuffleEnabled) activeTint else onBackdrop.copy(alpha = 0.7f),
-                    )
+                // Shuffle-on fills the whole button rather than just tinting the
+                // glyph — against the album-art backdrop a recolored icon reads as
+                // decoration, a filled circle reads as "on".
+                IconButton(
+                    onClick = { playback.toggleShuffle() },
+                    colors = if (shuffleEnabled) {
+                        IconButtonDefaults.iconButtonColors(
+                            containerColor = activeTint,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                        )
+                    } else {
+                        IconButtonDefaults.iconButtonColors(
+                            contentColor = onBackdrop.copy(alpha = 0.7f),
+                        )
+                    },
+                ) {
+                    Icon(Icons.Filled.Shuffle, contentDescription = "Shuffle")
                 }
                 IconButton(onClick = { song?.let { library.toggleFavorite(it.id) } }) {
                     Icon(
@@ -423,8 +516,12 @@ fun NowPlayingScreen(
                         tint = if (isFavorite) activeTint else onBackdrop.copy(alpha = 0.7f),
                     )
                 }
-                IconButton(onClick = { /* Lyrics: planned */ }) {
-                    Icon(Icons.Filled.Lyrics, contentDescription = "Lyrics", tint = onBackdrop.copy(alpha = 0.7f))
+                IconButton(onClick = onOpenLyrics, enabled = hasLyrics) {
+                    Icon(
+                        Icons.Filled.Lyrics,
+                        contentDescription = "Lyrics",
+                        tint = onBackdrop.copy(alpha = if (hasLyrics) 0.7f else 0.3f),
+                    )
                 }
                 IconButton(onClick = { playback.cycleRepeat() }) {
                     Icon(
@@ -439,6 +536,17 @@ fun NowPlayingScreen(
                         contentDescription = "Queue",
                         tint = onBackdrop.copy(alpha = 0.7f),
                     )
+                }
+                // Counterpart to radio's "Local Queue": hand the player back to
+                // the last-played station. Hidden when there's none to resume.
+                if (hasRadioStationToResume) {
+                    IconButton(onClick = { playback.enterRadioMode() }) {
+                        Icon(
+                            Icons.Filled.Radio,
+                            contentDescription = "Radio",
+                            tint = onBackdrop.copy(alpha = 0.7f),
+                        )
+                    }
                 }
             }
         }
@@ -507,9 +615,15 @@ private fun RadioHistoryList(history: List<RadioTrack>, loading: Boolean, onBack
         when {
             history.isEmpty() && loading -> CircularProgressIndicator(color = onBackdrop)
             history.isEmpty() -> Text("No track history for this station.", color = onBackdrop.copy(alpha = 0.8f))
-            else -> LazyColumn(Modifier.fillMaxSize()) {
-                items(history, key = { "${it.dateSec}-${it.title}" }) { track ->
-                    HistoryRow(track, isNowPlaying = track == history.first(), onBackdrop)
+            else -> {
+                // New tracks are prepended, which would otherwise push the current
+                // one out of view — follow the head of the list.
+                val listState = rememberLazyListState()
+                LaunchedEffect(history.first()) { listState.animateScrollToItem(0) }
+                LazyColumn(Modifier.fillMaxSize(), state = listState) {
+                    items(history, key = { "${it.dateSec}-${it.title}" }) { track ->
+                        HistoryRow(track, isNowPlaying = track == history.first(), onBackdrop)
+                    }
                 }
             }
         }

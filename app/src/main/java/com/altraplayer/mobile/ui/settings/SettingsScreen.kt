@@ -198,14 +198,6 @@ fun SettingsScreen(
                 supportingContent = { Text("Bands, presets, on/off") },
                 modifier = Modifier.clickable { onOpenEqualizer() },
             )
-            SectionHeader("Audio (planned)")
-            listOf("Bass Boost", "Stereo Widening", "Reverb", "Preamp", "Limiter", "DSP plugins")
-                .forEach { name ->
-                    ListItem(
-                        headlineContent = { Text(name) },
-                        supportingContent = { Text("Coming soon") },
-                    )
-                }
         }
     }
 

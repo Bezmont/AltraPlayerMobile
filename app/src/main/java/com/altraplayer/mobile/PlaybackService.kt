@@ -11,17 +11,25 @@ import android.os.Looper
 import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Metadata
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.extractor.metadata.icy.IcyInfo
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.altraplayer.mobile.playback.EqualizerController
+import com.altraplayer.mobile.playback.RADIO_ID_PREFIX
 import com.altraplayer.mobile.playback.toMediaItem
 import com.altraplayer.mobile.remote.RemoteControlServer
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -70,7 +78,24 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
 
-        val exo = ExoPlayer.Builder(this)
+        // The EQ runs in-app as an audio processor in ExoPlayer's sink, so it
+        // must exist before the player is built.
+        val eq = EqualizerController(applicationContext.appContainer.settingsRepository, serviceScope)
+        equalizerController = eq
+        _equalizerController.value = eq
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink = DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioProcessors(arrayOf(eq.processor))
+                .build()
+        }
+
+        val exo = ExoPlayer.Builder(this, renderersFactory)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -87,24 +112,9 @@ class PlaybackService : MediaSessionService() {
             .setCallback(sessionCallback)
             .build()
 
-        // Equalizer: `exo.audioSessionId` isn't reliably assigned right after
-        // construction, and in practice `AnalyticsListener.onAudioSessionIdChanged`
-        // doesn't reliably fire either (confirmed empirically — no event even
-        // after playback started) — so instead check `audioSessionId` on every
-        // regular player event, once real audio output exists. `attach()` is a
-        // cheap no-op once already attached to that exact session, so this is
-        // safe to call repeatedly.
-        val eq = EqualizerController(applicationContext.appContainer.settingsRepository, serviceScope)
-        equalizerController = eq
-        _equalizerController.value = eq
-        exo.addListener(object : Player.Listener {
-            override fun onEvents(player: Player, events: Player.Events) {
-                val sessionId = exo.audioSessionId
-                if (sessionId != C.AUDIO_SESSION_ID_UNSET) {
-                    eq.attach(sessionId)
-                }
-            }
-        })
+        exo.addListener(playbackErrorRecoveryListener)
+        exo.addListener(icyMetadataListener)
+        exo.addListener(persistListener)
 
         observeResumeSetting()
         registerHeadsetResume(exo)
@@ -129,6 +139,62 @@ class PlaybackService : MediaSessionService() {
      * while idle, same as Spotify/YouTube Music.
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
+    }
+
+    /**
+     * Without this, a source/decoder error (e.g. a corrupt file, or a SAF
+     * permission hiccup while ExoPlayer preloads the *next* queued item ahead of
+     * the current track ending — the likely cause of playback appearing to
+     * "freeze" a few seconds before a track ends) drops the player into
+     * [Player.STATE_IDLE] with no automatic recovery: `playWhenReady` stays
+     * true (so the UI still reads as playing) but nothing is prepared, and
+     * `seekToNextMediaItem()` is a no-op on an idle player, so even "next"
+     * appears to do nothing. Recover by skipping the failed item and
+     * re-preparing so the queue keeps moving instead of silently stalling.
+     */
+    private val playbackErrorRecoveryListener = object : Player.Listener {
+        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            val exo = player ?: return
+            val badIndex = exo.currentMediaItemIndex
+            val badItem = exo.currentMediaItem
+            Log.e(TAG, "player error, skipping to next item: ${error.errorCodeName}", error)
+            val nextIndex = when {
+                exo.mediaItemCount == 0 -> return
+                badIndex + 1 < exo.mediaItemCount -> badIndex + 1
+                else -> 0
+            }
+            // Move playback off the failed item *before* touching the playlist —
+            // mutating the currently-active (still-erroring) item's period is
+            // unsupported territory and previously caused this same track to
+            // reload instead of skipping, then crash the app on a second error.
+            if (nextIndex != badIndex) {
+                exo.seekTo(nextIndex, 0L)
+                exo.prepare()
+                exo.play()
+            }
+            // Re-seat the failed item with a fresh copy afterwards so ExoPlayer
+            // builds a new MediaSource/period for it — otherwise seeking back
+            // onto it later (e.g. via "previous") hits the same dead period,
+            // fails instantly, and this listener bounces past it again, making
+            // "previous" look broken. Deferred to a fresh main-thread message:
+            // doing this *inside* onPlayerError mutates the timeline while
+            // Media3's MediaSessionImpl is still mid-flush building PlayerInfo
+            // for this same error event, which throws an internal
+            // IllegalStateException (confirmed via crash log — PlayerInfo
+            // .Builder.build -> Assertions.checkState from onTimelineChanged)
+            // and previously crashed the app outright.
+            mainHandler.post {
+                val p = player ?: return@post
+                try {
+                    if (badItem != null && badIndex in 0 until p.mediaItemCount && badIndex != p.currentMediaItemIndex) {
+                        p.removeMediaItem(badIndex)
+                        p.addMediaItem(badIndex, badItem)
+                    }
+                } catch (ex: Exception) {
+                    Log.w(TAG, "failed to re-seat errored item: ${ex.message}")
+                }
+            }
+        }
     }
 
     // --- Media resumption ---
@@ -211,6 +277,87 @@ class PlaybackService : MediaSessionService() {
         )
     }
 
+    /**
+     * Publishes the live ICY stream title ("Artist - Title") of a radio stream.
+     * It has to be read here, off the real [ExoPlayer]: `Player.Listener.onMetadata`
+     * is one of the callbacks a [androidx.media3.session.MediaController] does not
+     * forward across the session, so `PlaybackConnection` never saw more than the
+     * title the station started with. Cleared on every item transition so a new
+     * station doesn't inherit the previous one's track.
+     */
+    private val icyMetadataListener = object : Player.Listener {
+        override fun onMetadata(metadata: Metadata) {
+            for (i in 0 until metadata.length()) {
+                (metadata.get(i) as? IcyInfo)?.title?.takeIf { it.isNotBlank() }?.let {
+                    _icyTitle.value = it
+                }
+            }
+        }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            _icyTitle.value = null
+        }
+    }
+
+    // --- Resume-point persistence ---
+
+    /**
+     * Saves the queue and resume point (track, position, shuffle, repeat) off the
+     * real player. This must live here rather than in `PlaybackConnection`: that
+     * controller only exists once the UI has been opened, so playback cold-started
+     * by a Bluetooth "play" ([onPlaybackResumption]) with no UI never saved its
+     * progress, and the next resumption started from a stale, earlier track.
+     *
+     * Saved on every track change, seek, play/pause (including the pause on a
+     * Bluetooth disconnect, via "audio becoming noisy") and mode change, plus a
+     * periodic checkpoint while playing in [positionTicker].
+     */
+    private val persistListener = object : Player.Listener {
+        override fun onEvents(p: Player, events: Player.Events) {
+            if (events.contains(Player.EVENT_TIMELINE_CHANGED)) persistQueue(p)
+            if (events.containsAny(
+                    Player.EVENT_TIMELINE_CHANGED,
+                    Player.EVENT_MEDIA_ITEM_TRANSITION,
+                    Player.EVENT_POSITION_DISCONTINUITY,
+                    Player.EVENT_IS_PLAYING_CHANGED,
+                    Player.EVENT_PLAY_WHEN_READY_CHANGED,
+                    Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED,
+                    Player.EVENT_REPEAT_MODE_CHANGED,
+                )
+            ) {
+                persistPlaybackState(p)
+            }
+        }
+    }
+
+    // Single-threaded, so writes land in the order they were issued (a stale
+    // position can't overwrite a newer one), and never cancelled, so the save made
+    // on the final pause still completes if the service is torn down right after.
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+
+    private fun isRadio(p: Player) = p.currentMediaItem?.mediaId?.startsWith(RADIO_ID_PREFIX) == true
+
+    private fun persistQueue(p: Player) {
+        // A radio stream replaces the queue on the shared player; keep the last
+        // music queue on disk instead of overwriting it.
+        if (isRadio(p)) return
+        val ids = (0 until p.mediaItemCount).mapNotNull { p.getMediaItemAt(it).mediaId.toLongOrNull() }
+        val repo = applicationContext.appContainer.musicRepository
+        persistScope.launch { repo.saveQueue(ids) }
+    }
+
+    private fun persistPlaybackState(p: Player) {
+        if (isRadio(p) || p.mediaItemCount == 0) return
+        // Read on the player's thread; only the write goes to the IO queue.
+        val index = p.currentMediaItemIndex.coerceAtLeast(0)
+        val positionMs = p.currentPosition.coerceAtLeast(0)
+        val shuffle = p.shuffleModeEnabled
+        val repeat = p.repeatMode
+        val settings = applicationContext.appContainer.settingsRepository
+        persistScope.launch { settings.savePlaybackState(index, positionMs, shuffle, repeat) }
+    }
+
     // --- Remote control server ---
 
     /** Push status/queue to remotes whenever playback state changes. */
@@ -229,17 +376,32 @@ class PlaybackService : MediaSessionService() {
             ) {
                 srv.broadcastStatus()
             }
-            if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION)) {
+            // A timeline change is a real mutation of the item list — that warrants the full
+            // snapshot. A media-item transition only moves the now-playing index, so it sends the
+            // tiny queueindex frame; re-sending the whole queue on every track change was the
+            // largest source of remote traffic and made "next" feel slow on thin clients.
+            if (events.contains(Player.EVENT_TIMELINE_CHANGED)) {
                 srv.broadcastQueue()
+            } else if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION)) {
+                srv.broadcastQueueIndex()
             }
         }
     }
 
-    /** While playing, push position ~1 Hz (state events alone don't cover the ticking clock). */
+    private var persistTick = 0
+
+    /**
+     * While playing, push position ~1 Hz (state events alone don't cover the
+     * ticking clock), and checkpoint the resume point every few seconds so a kill
+     * we get no event for still resumes close to where playback was.
+     */
     private val positionTicker = object : Runnable {
         override fun run() {
-            val srv = remoteServer
-            if (srv != null && player?.isPlaying == true) srv.broadcastStatus()
+            val p = player
+            if (p?.isPlaying == true) {
+                remoteServer?.broadcastStatus()
+                if (++persistTick % PERSIST_EVERY_TICKS == 0) persistPlaybackState(p)
+            }
             mainHandler.postDelayed(this, POSITION_TICK_MS)
         }
     }
@@ -289,6 +451,7 @@ class PlaybackService : MediaSessionService() {
                 val server = RemoteControlServer(
                     port = port,
                     player = exo,
+                    playback = applicationContext.appContainer.playbackConnection,
                     mainHandler = mainHandler,
                     contentResolver = contentResolver,
                     tokenProvider = { remoteToken },
@@ -384,12 +547,16 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(positionTicker)
+        player?.let {
+            persistPlaybackState(it)
+            it.removeListener(persistListener)
+        }
         stopRemote()
         player?.removeListener(remoteBroadcastListener)
+        player?.removeListener(playbackErrorRecoveryListener)
         deviceCallback?.let { audioManager?.unregisterAudioDeviceCallback(it) }
         deviceCallback = null
         audioManager = null
-        equalizerController?.release()
         equalizerController = null
         _equalizerController.value = null
         serviceScope.cancel()
@@ -405,11 +572,16 @@ class PlaybackService : MediaSessionService() {
     companion object {
         private const val TAG = "PlaybackService"
         private const val POSITION_TICK_MS = 1000L
+        private const val PERSIST_EVERY_TICKS = 3
 
         // Published as a same-process singleton (not a MediaSession custom
         // command) since PlaybackService has no `android:process` in the
         // manifest and runs in the app's default process alongside the UI. If
         // that ever changes, this needs to become a session command instead.
+        // Same-process singleton, for the same reason as [equalizerController].
+        private val _icyTitle = MutableStateFlow<String?>(null)
+        val icyTitle: StateFlow<String?> = _icyTitle.asStateFlow()
+
         private val _equalizerController = MutableStateFlow<EqualizerController?>(null)
         val equalizerController: StateFlow<EqualizerController?> = _equalizerController.asStateFlow()
     }

@@ -28,7 +28,7 @@ class AppContainer(context: Context) {
     val musicRepository = MusicRepository(context)
     val settingsRepository = SettingsRepository(context)
     val radioRepository = RadioRepository()
-    val playbackConnection = PlaybackConnection(context, musicRepository, settingsRepository)
+    val playbackConnection = PlaybackConnection(context, musicRepository, settingsRepository, radioRepository)
 }
 
 /** Convenience accessor from any [Context]. */

@@ -5,6 +5,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,13 +19,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.PlaylistAdd
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,10 +60,12 @@ import com.altraplayer.mobile.data.nameKey
 import com.altraplayer.mobile.data.model.Song
 import com.altraplayer.mobile.ui.MiniPlayerBarHeight
 import com.altraplayer.mobile.ui.LibraryViewModel
+import com.altraplayer.mobile.ui.LocalOpenLyrics
 import com.altraplayer.mobile.ui.LocalPlayback
 import com.altraplayer.mobile.ui.components.Artwork
 import com.altraplayer.mobile.ui.components.DraggableScrollbar
 import com.altraplayer.mobile.ui.components.NamePlaylistDialog
+import com.altraplayer.mobile.ui.lyrics.LyricsMenuItem
 import kotlinx.coroutines.flow.drop
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
@@ -79,6 +83,7 @@ fun QueueScreen(
     modifier: Modifier = Modifier,
 ) {
     val playback = LocalPlayback.current
+    val openLyrics = LocalOpenLyrics.current
     val queueIds by playback.queueMediaIds.collectAsStateWithLifecycle()
     val currentMediaId by playback.currentMediaId.collectAsStateWithLifecycle()
     val currentIndex by playback.currentIndex.collectAsStateWithLifecycle()
@@ -101,6 +106,24 @@ fun QueueScreen(
             val reused = pool[song.id]?.let { if (it.isNotEmpty()) it.removeAt(0) else null }
             reused ?: QueueEntry(uid = nextUid++, song = song)
         }
+    }
+
+    // On a cold start the saved queue is put back on the player only after the
+    // controller connects and the library scan finishes; until then (and for the
+    // one frame before [entries] catches up with a populated queue) show a loading
+    // screen rather than an empty queue. Placed before the list's own state so the
+    // initial scroll-to-current runs once the real list is composed.
+    val isRestored by playback.isRestored.collectAsStateWithLifecycle()
+    val hydrating = !isRestored ||
+        (entries.isEmpty() && queueIds.any { id -> id.toLongOrNull()?.let(songsById::containsKey) == true })
+    if (hydrating) {
+        Box(
+            modifier = modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface),
+            contentAlignment = Alignment.Center,
+        ) {
+            CircularProgressIndicator()
+        }
+        return
     }
 
     val listState = rememberLazyListState()
@@ -129,13 +152,20 @@ fun QueueScreen(
             .drop(1)
             .collect {
                 if (entries.isNotEmpty()) {
-                    // Jump straight to the track — animating a long queue is sluggish.
-                    listState.scrollToItem(currentIndex.coerceIn(0, entries.lastIndex))
+                    val target = currentIndex.coerceIn(0, entries.lastIndex)
+                    // Only pull the list to the current track when it isn't already
+                    // on screen — tapping (or advancing to) a track you can already
+                    // see shouldn't yank it to the top. Jump straight to it when it
+                    // is off screen; animating a long queue is sluggish.
+                    val alreadyVisible = listState.layoutInfo.visibleItemsInfo.any { it.index == target }
+                    if (!alreadyVisible) listState.scrollToItem(target)
                 }
             }
     }
 
     var saving by remember { mutableStateOf(false) }
+    // Clearing the queue is not undoable, so it goes through a confirmation.
+    var confirmingClear by remember { mutableStateOf(false) }
 
     Scaffold(
         modifier = modifier,
@@ -180,7 +210,7 @@ fun QueueScreen(
                 }) {
                     Text("Now playing")
                 }
-                IconButton(onClick = { playback.clearQueue(); onQueueCleared() }) {
+                IconButton(onClick = { confirmingClear = true }, enabled = entries.isNotEmpty()) {
                     Icon(Icons.Filled.Clear, contentDescription = "Clear queue")
                 }
             }
@@ -196,9 +226,11 @@ fun QueueScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(end = 28.dp, bottom = miniReserve),
                 ) {
-                    items(entries, key = { it.uid }) { entry ->
+                    itemsIndexed(entries, key = { _, e -> e.uid }) { index, entry ->
                         ReorderableItem(reorderState, key = entry.uid) { isDragging ->
-                            val isCurrent = entry.song.id.toString() == currentMediaId
+                            // Match by queue position, not song id: the same track can be
+                            // queued more than once and only the playing copy should light up.
+                            val isCurrent = index == currentIndex
                             // Swipe right (start -> end) to remove the track.
                             val dismissState = rememberSwipeToDismissBoxState(
                                 confirmValueChange = { value ->
@@ -291,6 +323,10 @@ fun QueueScreen(
                                                 onGoToArtist(entry.song.artist.nameKey().hashCode().toLong())
                                             },
                                         )
+                                        LyricsMenuItem(entry.song) {
+                                            menuOpen = false
+                                            openLyrics(entry.song.id)
+                                        }
                                     }
                                   }
                                 }
@@ -328,6 +364,24 @@ fun QueueScreen(
         } else {
             Column(Modifier.padding(padding).fillMaxSize()) { queueBody() }
         }
+    }
+
+    if (confirmingClear) {
+        AlertDialog(
+            onDismissRequest = { confirmingClear = false },
+            title = { Text("Clear queue?") },
+            text = { Text("This removes all ${entries.size} tracks from the play queue and stops playback.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmingClear = false
+                    playback.clearQueue()
+                    onQueueCleared()
+                }) { Text("Clear") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmingClear = false }) { Text("Cancel") }
+            },
+        )
     }
 
     if (saving) {
