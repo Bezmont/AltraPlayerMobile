@@ -36,6 +36,12 @@ data class AppSettings(
     val songSort: SongSort = SongSort.TITLE,
     val artistViewMode: ArtistViewMode = ArtistViewMode.HYBRID,
     val resumeOnHeadsetConnect: Boolean = false,
+    /** Picking a track in the play queue while shuffling turns shuffle off. */
+    val queuePickDisablesShuffle: Boolean = false,
+    /** Reordering the play queue while shuffling turns shuffle off. */
+    val queueReorderDisablesShuffle: Boolean = false,
+    /** Pinch on the Now Playing artwork opens a sticky full-screen zoom. */
+    val artworkZoomEnabled: Boolean = true,
     /** SAF tree uri of the chosen music folder (for display + persisted access). */
     val musicFolderUri: String? = null,
     /** Human-readable folder name shown in Settings. */
@@ -55,6 +61,8 @@ data class AppSettings(
     val eqBandLevels: List<Int> = emptyList(),
     /** Cosmetic "currently selected preset" hint; "" means Custom. Not restored by index. */
     val eqPresetName: String = "",
+    /** The one-time "save phone-only playlists to the library folder" offer was declined. */
+    val phonePlaylistExportDismissed: Boolean = false,
 ) {
     val hasMusicFolder: Boolean
         get() = musicFolderRelativePath != null || musicFolderAbsolutePath != null
@@ -80,6 +88,9 @@ class SettingsRepository(private val context: Context) {
         val SORT = stringPreferencesKey("song_sort")
         val ARTIST_VIEW = stringPreferencesKey("artist_view_mode")
         val RESUME_HEADSET = booleanPreferencesKey("resume_on_headset")
+        val QUEUE_PICK_UNSHUFFLE = booleanPreferencesKey("queue_pick_disables_shuffle")
+        val QUEUE_REORDER_UNSHUFFLE = booleanPreferencesKey("queue_reorder_disables_shuffle")
+        val ARTWORK_ZOOM = booleanPreferencesKey("artwork_zoom_enabled")
         val FOLDER_URI = stringPreferencesKey("music_folder_uri")
         val FOLDER_NAME = stringPreferencesKey("music_folder_name")
         val FOLDER_REL = stringPreferencesKey("music_folder_rel")
@@ -96,6 +107,7 @@ class SettingsRepository(private val context: Context) {
         val EQ_ENABLED = booleanPreferencesKey("eq_enabled")
         val EQ_BAND_LEVELS = stringPreferencesKey("eq_band_levels")
         val EQ_PRESET_NAME = stringPreferencesKey("eq_preset_name")
+        val PHONE_PLAYLIST_EXPORT_DISMISSED = booleanPreferencesKey("phone_playlist_export_dismissed")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -110,6 +122,9 @@ class SettingsRepository(private val context: Context) {
             artistViewMode = prefs[Keys.ARTIST_VIEW]?.let { runCatching { ArtistViewMode.valueOf(it) }.getOrNull() }
                 ?: ArtistViewMode.HYBRID,
             resumeOnHeadsetConnect = prefs[Keys.RESUME_HEADSET] ?: false,
+            queuePickDisablesShuffle = prefs[Keys.QUEUE_PICK_UNSHUFFLE] ?: false,
+            queueReorderDisablesShuffle = prefs[Keys.QUEUE_REORDER_UNSHUFFLE] ?: false,
+            artworkZoomEnabled = prefs[Keys.ARTWORK_ZOOM] ?: true,
             musicFolderUri = prefs[Keys.FOLDER_URI],
             musicFolderName = prefs[Keys.FOLDER_NAME],
             musicFolderRelativePath = prefs[Keys.FOLDER_REL],
@@ -124,8 +139,12 @@ class SettingsRepository(private val context: Context) {
                 ?.mapNotNull { it.toIntOrNull() }
                 ?: emptyList(),
             eqPresetName = prefs[Keys.EQ_PRESET_NAME] ?: "",
+            phonePlaylistExportDismissed = prefs[Keys.PHONE_PLAYLIST_EXPORT_DISMISSED] ?: false,
         )
     }
+
+    suspend fun setPhonePlaylistExportDismissed() =
+        edit { it[Keys.PHONE_PLAYLIST_EXPORT_DISMISSED] = true }
 
     suspend fun setThemeMode(mode: ThemeMode) =
         edit { it[Keys.THEME] = mode.name }
@@ -147,6 +166,15 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setResumeOnHeadsetConnect(enabled: Boolean) =
         edit { it[Keys.RESUME_HEADSET] = enabled }
+
+    suspend fun setQueuePickDisablesShuffle(enabled: Boolean) =
+        edit { it[Keys.QUEUE_PICK_UNSHUFFLE] = enabled }
+
+    suspend fun setQueueReorderDisablesShuffle(enabled: Boolean) =
+        edit { it[Keys.QUEUE_REORDER_UNSHUFFLE] = enabled }
+
+    suspend fun setArtworkZoomEnabled(enabled: Boolean) =
+        edit { it[Keys.ARTWORK_ZOOM] = enabled }
 
     // --- Remote control ---
     /** Enable/disable the remote server; generates a pairing token on first enable. */

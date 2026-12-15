@@ -72,6 +72,7 @@ class MediaStoreScanner(private val context: Context) {
             MediaStore.Audio.Media.YEAR,
             MediaStore.Audio.Media.DATE_ADDED,
             MediaStore.Audio.Media.MIME_TYPE,
+            @Suppress("DEPRECATION") MediaStore.Audio.Media.DATA,
         )
         val minDuration = if (ignoreShortTracks) 5000 else 0
         val selectionBuilder = StringBuilder(
@@ -113,6 +114,8 @@ class MediaStoreScanner(private val context: Context) {
                 val yearCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.YEAR)
                 val dateAddedCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_ADDED)
                 val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.MIME_TYPE)
+                @Suppress("DEPRECATION")
+                val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
 
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
@@ -132,6 +135,9 @@ class MediaStoreScanner(private val context: Context) {
                         year = cursor.getInt(yearCol),
                         dateAddedSec = cursor.getLong(dateAddedCol),
                         mimeType = cursor.getString(mimeCol) ?: "audio/*",
+                        // DATA is deprecated for opening files but still reports the real
+                        // path on every API level — exactly what playlist matching needs.
+                        path = cursor.getString(dataCol)?.takeIf { it.startsWith("/") },
                     )
                 }
             }

@@ -10,7 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Equalizer
@@ -57,7 +57,10 @@ fun SongList(
     modifier: Modifier = Modifier,
     emptyText: String = "Nothing here yet.",
     header: (LazyListScope.() -> Unit)? = null,
-    onRemove: ((Song) -> Unit)? = null,
+    /** Items after the songs (e.g. a playlist's missing entries). */
+    footer: (LazyListScope.() -> Unit)? = null,
+    /** "Remove" in the row menu; gets the row's position in [songs] (duplicates are allowed). */
+    onRemove: ((index: Int, song: Song) -> Unit)? = null,
     /** When provided (and there's no header), shows an A–Z fast-scroll rail. */
     sections: List<ScrollSection>? = null,
 ) {
@@ -72,7 +75,10 @@ fun SongList(
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
 
-    if (songs.isEmpty() && header == null) {
+    // Playlists may hold the same song twice; LazyColumn keys must be unique.
+    val hasDuplicates = remember(songs) { songs.distinctBy { it.id }.size != songs.size }
+
+    if (songs.isEmpty() && header == null && footer == null) {
         Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text(emptyText, style = MaterialTheme.typography.bodyLarge)
         }
@@ -82,8 +88,10 @@ fun SongList(
     Box(modifier.fillMaxSize()) {
         LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
             header?.invoke(this)
-            items(songs, key = { it.id }) { song ->
-                val index = songs.indexOf(song)
+            itemsIndexed(
+                songs,
+                key = { index, song -> if (hasDuplicates) "$index:${song.id}" else song.id },
+            ) { index, song ->
                 SongRow(
                     song = song,
                     isCurrent = song.id.toString() == currentMediaId,
@@ -93,9 +101,10 @@ fun SongList(
                     onAddToQueue = { playback.addToQueue(listOf(song)) },
                     onAddToPlaylist = { addTarget = listOf(song.id) },
                     onToggleFavorite = { library.toggleFavorite(song.id) },
-                    onRemove = onRemove?.let { remove -> { remove(song) } },
+                    onRemove = onRemove?.let { remove -> { remove(index, song) } },
                 )
             }
+            footer?.invoke(this)
         }
         // Fast scroll only makes sense on a flat, sorted list (no header offset).
         if (sections != null && header == null && songs.isNotEmpty()) {
@@ -112,8 +121,8 @@ fun SongList(
         AddToPlaylistDialog(
             playlists = playlists,
             onDismiss = { addTarget = null },
-            onSelect = { playlistId ->
-                library.addToPlaylist(playlistId, target)
+            onSelect = { playlist ->
+                library.addToPlaylist(playlist, target)
                 addTarget = null
             },
             onCreateNew = {

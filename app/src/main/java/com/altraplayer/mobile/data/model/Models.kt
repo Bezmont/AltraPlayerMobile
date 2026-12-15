@@ -23,6 +23,11 @@ data class Song(
     val year: Int,
     val dateAddedSec: Long,
     val mimeType: String,
+    /**
+     * Absolute file path ("/storage/emulated/0/Music/A/x.flac"), used to match library
+     * playlist path lines. Null if MediaStore didn't report one.
+     */
+    val path: String? = null,
 ) {
     val artworkUri: Uri get() = albumArtUri(albumId)
 }
@@ -58,6 +63,14 @@ data class Genre(
     val artworkUri: Uri? get() = sampleAlbumId?.let { albumArtUri(it) }
 }
 
+/** Where a playlist is stored. */
+enum class PlaylistSource {
+    /** A `.m3u8`/`.m3u` file in the music folder's `Playlists/` — shared with desktop. */
+    LIBRARY,
+    /** Room only — made before library playlists existed, or while the folder was read-only. */
+    PHONE,
+}
+
 /** A user playlist with a resolved track count for list display. */
 data class Playlist(
     val id: Long,
@@ -65,6 +78,15 @@ data class Playlist(
     val createdAt: Long,
     val songCount: Int,
     val sampleAlbumId: Long?,
+    val source: PlaylistSource = PlaylistSource.PHONE,
+    /** Entries whose file isn't in the library (library playlists only). */
+    val missingCount: Int = 0,
+    /** False for a library playlist while the folder grant is read-only. */
+    val editable: Boolean = true,
 ) {
+    /** Route key: "file:<id>" or "user:<id>" — the two id spaces are separate. */
+    val key: String
+        get() = if (source == PlaylistSource.LIBRARY) "file:$id" else "user:$id"
+
     val artworkUri: Uri? get() = sampleAlbumId?.let { albumArtUri(it) }
 }

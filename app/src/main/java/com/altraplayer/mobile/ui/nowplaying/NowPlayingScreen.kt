@@ -106,6 +106,9 @@ fun NowPlayingScreen(
     val songsById by library.songsById.collectAsStateWithLifecycle()
     val favorites by library.favoriteIdSet.collectAsStateWithLifecycle()
     val equalizerUiState by playback.equalizerUiState.collectAsStateWithLifecycle()
+    val settings by library.settings.collectAsStateWithLifecycle()
+    val zoomEnabled = settings.artworkZoomEnabled
+    val zoom = rememberArtZoomState()
 
     // Radio state: while a station streams, it drives artwork/track-info/
     // transport instead of `song` (which stays null for a radio media id).
@@ -243,6 +246,8 @@ fun NowPlayingScreen(
     val maxValue = durationMs.coerceAtLeast(1L).toFloat()
 
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    // Turning the setting off closes a zoom that's open.
+    LaunchedEffect(zoomEnabled) { if (!zoomEnabled) zoom.close() }
 
     // --- Reusable content blocks (capture the state above) so portrait and
     //     landscape share exactly the same widgets/behaviour. ---
@@ -291,6 +296,7 @@ fun NowPlayingScreen(
                     Artwork(
                         uri = currentRadioStation?.imageUrl?.let { Uri.parse(it) },
                         modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+                            .pinchToZoom(zoom, zoomEnabled)
                             .pointerInput(Unit) {
                                 detectTapGestures(onDoubleTap = { playback.togglePlayPause() })
                             },
@@ -300,6 +306,7 @@ fun NowPlayingScreen(
             } else {
                 var dragY by remember { mutableFloatStateOf(0f) }
                 val artGestures = Modifier
+                    .pinchToZoom(zoom, zoomEnabled)
                     .pointerInput(Unit) {
                         detectTapGestures(onDoubleTap = { playback.togglePlayPause() })
                     }
@@ -309,6 +316,8 @@ fun NowPlayingScreen(
                                 if (dragY < -100) onOpenQueue()
                                 dragY = 0f
                             },
+                            // A pinch starting mid-drag consumes the events and cancels it.
+                            onDragCancel = { dragY = 0f },
                         ) { _, dragAmount -> dragY += dragAmount }
                     }
                 if (orderedSongs.isEmpty()) {
@@ -555,6 +564,7 @@ fun NowPlayingScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
+            .artZoomViewport(zoom)
             .background(
                 Brush.verticalGradient(
                     listOf(dominant, MaterialTheme.colorScheme.surface),
@@ -605,6 +615,12 @@ fun NowPlayingScreen(
                 secondary()
             }
         }
+        // Last child, so the open zoom view draws over (and takes touches from)
+        // the whole screen. Follows the playing art if the track changes.
+        ArtZoomOverlay(
+            zoom,
+            if (isRadio) currentRadioStation?.imageUrl?.let { Uri.parse(it) } else song?.artworkUri,
+        )
     }
 }
 

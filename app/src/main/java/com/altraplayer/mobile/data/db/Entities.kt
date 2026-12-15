@@ -43,3 +43,13 @@ data class QueueItemEntity(
     @PrimaryKey val position: Int,
     val songId: Long,
 )
+
+/**
+ * The file path last seen for each MediaStore song id. Lets a rescan recognise a song that
+ * MediaStore re-indexed under a new id (same path, new id) and move its user data across.
+ */
+@Entity(tableName = "song_paths")
+data class SongPathEntity(
+    @PrimaryKey val songId: Long,
+    val path: String,
+)

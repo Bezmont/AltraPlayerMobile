@@ -45,6 +45,10 @@ interface PlayCountDao {
 
     @Query("SELECT songId FROM play_counts ORDER BY lastPlayedAt DESC LIMIT :limit")
     fun observeRecentlyPlayed(limit: Int = 200): Flow<List<Long>>
+
+    /** Every song with at least one play. A song with no row has never been played. */
+    @Query("SELECT * FROM play_counts")
+    fun observeAll(): Flow<List<PlayCountEntity>>
 }
 
 @Dao
@@ -109,5 +113,67 @@ interface QueueDao {
     suspend fun replaceQueue(songIds: List<Long>) {
         clear()
         insertAll(songIds.mapIndexed { index, id -> QueueItemEntity(position = index, songId = id) })
+    }
+}
+
+/**
+ * Keeps user data (play counts, favorites, phone playlists, saved queue) attached to a song when
+ * MediaStore gives its file a new id. See [com.altraplayer.mobile.data.songIdRemap].
+ */
+@Dao
+interface SongIdentityDao {
+    @Query("SELECT * FROM song_paths")
+    suspend fun allPaths(): List<SongPathEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPaths(rows: List<SongPathEntity>)
+
+    @Query("DELETE FROM song_paths WHERE songId = :songId")
+    suspend fun deletePath(songId: Long)
+
+    @Query("SELECT * FROM play_counts WHERE songId = :songId")
+    suspend fun playCount(songId: Long): PlayCountEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putPlayCount(row: PlayCountEntity)
+
+    @Query("DELETE FROM play_counts WHERE songId = :songId")
+    suspend fun deletePlayCount(songId: Long)
+
+    @Query("UPDATE OR IGNORE favorites SET songId = :newId WHERE songId = :oldId")
+    suspend fun moveFavorite(oldId: Long, newId: Long)
+
+    @Query("DELETE FROM favorites WHERE songId = :songId")
+    suspend fun deleteFavorite(songId: Long)
+
+    @Query("UPDATE playlist_songs SET songId = :newId WHERE songId = :oldId")
+    suspend fun movePlaylistSongs(oldId: Long, newId: Long)
+
+    @Query("UPDATE queue_items SET songId = :newId WHERE songId = :oldId")
+    suspend fun moveQueueItems(oldId: Long, newId: Long)
+
+    /** Applies [remap] (old id -> new id), then records [current] (id -> path) for next time. */
+    @Transaction
+    suspend fun apply(remap: Map<Long, Long>, current: Map<Long, String>) {
+        for ((oldId, newId) in remap) {
+            // Merge counts in case the new id was already played before this scan caught up.
+            playCount(oldId)?.let { old ->
+                val new = playCount(newId)
+                putPlayCount(
+                    PlayCountEntity(
+                        songId = newId,
+                        count = old.count + (new?.count ?: 0),
+                        lastPlayedAt = maxOf(old.lastPlayedAt, new?.lastPlayedAt ?: 0L),
+                    ),
+                )
+                deletePlayCount(oldId)
+            }
+            moveFavorite(oldId, newId)
+            deleteFavorite(oldId) // left behind only if the new id was already a favorite
+            movePlaylistSongs(oldId, newId)
+            moveQueueItems(oldId, newId)
+            deletePath(oldId)
+        }
+        upsertPaths(current.map { (id, path) -> SongPathEntity(id, path) })
     }
 }

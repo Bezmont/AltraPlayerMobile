@@ -387,7 +387,7 @@ private fun MainScaffold(
                         PlaylistsScreen(
                             library,
                             onOpenSmart = { navController.navigate(Routes.smartPlaylist(it)) },
-                            onOpenUser = { navController.navigate(Routes.userPlaylist(it)) },
+                            onOpenPlaylist = { navController.navigate(Routes.playlist(it)) },
                             modifier = m,
                         )
                     }

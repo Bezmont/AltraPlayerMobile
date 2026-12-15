@@ -38,10 +38,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.altraplayer.mobile.BuildConfig
 import com.altraplayer.mobile.data.ArtistViewMode
 import com.altraplayer.mobile.data.ThemeMode
 import com.altraplayer.mobile.data.resolveFolderSelection
 import com.altraplayer.mobile.ui.LibraryViewModel
+import java.text.DateFormat
+import java.util.Date
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -156,6 +159,24 @@ fun SettingsScreen(
                 checked = settings.resumeOnHeadsetConnect,
                 onChange = { library.setResumeOnHeadset(it) },
             )
+            SwitchRow(
+                title = "Turn off shuffle when picking from queue",
+                subtitle = "Choosing a track in the play queue continues in queue order from there",
+                checked = settings.queuePickDisablesShuffle,
+                onChange = { library.setQueuePickDisablesShuffle(it) },
+            )
+            SwitchRow(
+                title = "Turn off shuffle when reordering queue",
+                subtitle = "Dragging a track in the play queue makes playback follow the new queue order",
+                checked = settings.queueReorderDisablesShuffle,
+                onChange = { library.setQueueReorderDisablesShuffle(it) },
+            )
+            SwitchRow(
+                title = "Pinch to zoom artwork",
+                subtitle = "Pinch the Now Playing artwork to zoom in full screen; it stays zoomed until you pinch back out or tap X",
+                checked = settings.artworkZoomEnabled,
+                onChange = { library.setArtworkZoomEnabled(it) },
+            )
 
             HorizontalDivider()
             SectionHeader("Remote control")
@@ -198,6 +219,10 @@ fun SettingsScreen(
                 supportingContent = { Text("Bands, presets, on/off") },
                 modifier = Modifier.clickable { onOpenEqualizer() },
             )
+
+            HorizontalDivider()
+            SectionHeader("About")
+            AboutSection()
         }
     }
 
@@ -278,4 +303,53 @@ private fun localIpv4Addresses(): List<String> = buildList {
     } catch (_: Exception) {
         // best-effort — an empty list is fine
     }
+}
+
+/**
+ * Version, build and install details. "Built" comes from the running code itself; "Installed"
+ * is when the package manager last installed the APK. Android Studio's optimised deploy (Android
+ * 11+) can push new code without a real install, and a system update wipes that code again —
+ * so a build newer than the install means the running code is temporary, and we say so.
+ */
+@Composable
+private fun AboutSection() {
+    val context = LocalContext.current
+    val info = remember {
+        runCatching {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0)
+        }.getOrNull()
+    }
+    val format = remember { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT) }
+    val built = BuildConfig.BUILD_TIME_MILLIS
+    val installed = info?.lastUpdateTime ?: 0L
+    // A real install always happens after the build it installs; a small slack covers clock skew.
+    val temporary = installed in 1 until built - 60_000
+
+    ListItem(
+        headlineContent = { Text("Version") },
+        supportingContent = {
+            Text("${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · ${BuildConfig.GIT_COMMIT}")
+        },
+    )
+    ListItem(
+        headlineContent = { Text("Built") },
+        supportingContent = { Text(format.format(Date(built))) },
+    )
+    ListItem(
+        headlineContent = { Text("Installed") },
+        supportingContent = {
+            Column {
+                Text(if (installed > 0) format.format(Date(installed)) else "Unknown")
+                if (temporary) {
+                    Text(
+                        "This build was pushed by Android Studio without a full install. " +
+                            "A system update or cache clean will revert it to the installed version.",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        },
+    )
 }

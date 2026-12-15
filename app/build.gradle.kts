@@ -5,6 +5,23 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+// Version: 0.1.N where N is the git commit count, so it rises with every commit with nothing to
+// bump by hand. Builds between commits share N; the build time and "+dirty" tell those apart in
+// Settings → About. Falls back to 0 / "unknown" when git isn't available (e.g. a source zip).
+fun git(vararg args: String): String? = try {
+    providers.exec {
+        commandLine("git", *args)
+        isIgnoreExitValue = true
+    }.standardOutput.asText.get().trim().ifEmpty { null }
+} catch (e: Exception) {
+    null
+}
+
+val commitCount = git("rev-list", "--count", "HEAD")?.toIntOrNull() ?: 0
+val commitHash = git("rev-parse", "--short", "HEAD") ?: "unknown"
+val isDirty = git("status", "--porcelain") != null
+val buildTimeMillis = System.currentTimeMillis()
+
 android {
     namespace = "com.altraplayer.mobile"
     compileSdk = 35
@@ -13,8 +30,13 @@ android {
         applicationId = "com.altraplayer.mobile"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        // versionCode must never go down for an install over an existing one; the commit
+        // count only grows (as long as history isn't rewritten), and 1 was the old fixed value.
+        versionCode = maxOf(commitCount, 1)
+        versionName = "0.1.$commitCount"
+
+        buildConfigField("String", "GIT_COMMIT", "\"$commitHash${if (isDirty) "+dirty" else ""}\"")
+        buildConfigField("long", "BUILD_TIME_MILLIS", "${buildTimeMillis}L")
 
         vectorDrawables {
             useSupportLibrary = true
@@ -40,6 +62,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -86,4 +109,7 @@ dependencies {
     // WebSocket server for the remote-control feature (MIT)
     implementation(libs.java.websocket)
     runtimeOnly(libs.slf4j.nop)
+
+    // JVM unit tests (test classpath only — not packaged into the app)
+    testImplementation(libs.junit)
 }

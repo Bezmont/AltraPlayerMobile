@@ -163,9 +163,7 @@ class PlaybackConnection(
 
     private val listener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            mediaItem?.mediaId?.toLongOrNull()?.let { songId ->
-                scope.launch(Dispatchers.IO) { repository.incrementPlayCount(songId) }
-            }
+            // Play counts are recorded by PlaybackService (ListenCounter), not here.
             refreshState()
         }
 
@@ -235,6 +233,14 @@ class PlaybackConnection(
             _currentRadioStation.value = null
             _radioTrackTitle.value = null
             localQueueSnapshot = null
+        } else if (_currentRadioStation.value == null) {
+            // A stream started from outside the app (Android Auto) never went through
+            // playRadio, so rebuild the station from the media item for Now Playing.
+            c.currentMediaItem?.let { item ->
+                _currentRadioStation.value = stationFromMediaItem(item)
+                _radioNoStationLoaded.value = false
+                _hasRadioStationToResume.value = true
+            }
         }
         // The local music queue is the live player queue, unless radio has taken
         // over the player — then it's the snapshot we set aside.
@@ -427,8 +433,9 @@ class PlaybackConnection(
         _positionMs.value = ms
     }
 
-    fun playIndex(index: Int, play: Boolean = true) {
+    fun playIndex(index: Int, play: Boolean = true, disableShuffle: Boolean = false) {
         val c = controller ?: return
+        if (disableShuffle && c.shuffleModeEnabled) c.shuffleModeEnabled = false
         c.seekToDefaultPosition(index)
         if (play) c.play()
     }
@@ -448,12 +455,77 @@ class PlaybackConnection(
         }
     }
 
-    fun moveQueueItem(from: Int, to: Int) {
-        controller?.moveMediaItem(from, to)
+    fun moveQueueItem(from: Int, to: Int, disableShuffle: Boolean = false) {
+        val c = controller ?: return
+        if (disableShuffle && c.shuffleModeEnabled) c.shuffleModeEnabled = false
+        c.moveMediaItem(from, to)
     }
 
-    fun removeQueueItem(index: Int) {
-        controller?.removeMediaItem(index)
+    /**
+     * "Play next" for a track already in the queue: moves it to just after the
+     * current track. Like [playNext], turns shuffle off, since the shuffled order
+     * wouldn't play it next.
+     */
+    fun moveToPlayNext(index: Int) {
+        val c = controller ?: return
+        val current = c.currentMediaItemIndex
+        if (index !in 0 until c.mediaItemCount || index == current) return
+        if (c.shuffleModeEnabled) c.shuffleModeEnabled = false
+        // Removing an earlier item shifts the current one down by one.
+        val target = if (index < current) current else current + 1
+        if (target != index) c.moveMediaItem(index, target)
+    }
+
+    /** Applies a series of `moveMediaItem(from, to)` steps (see `ui/queue/QueueSelection.kt`). */
+    fun applyQueueMoves(moves: List<Pair<Int, Int>>, disableShuffle: Boolean = false) {
+        val c = controller ?: return
+        if (moves.isEmpty()) return
+        if (disableShuffle && c.shuffleModeEnabled) c.shuffleModeEnabled = false
+        moves.forEach { (from, to) -> c.moveMediaItem(from, to) }
+    }
+
+    /** Removes `[from, toExclusive)` runs of the queue, given last run first so indices stay valid. */
+    fun removeQueueRuns(runs: List<Pair<Int, Int>>) {
+        val c = controller ?: return
+        runs.forEach { (from, toExclusive) -> c.removeMediaItems(from, toExclusive) }
+    }
+
+    /**
+     * Removes the queue item at [index] and returns what [restoreQueueItem] needs to put it
+     * back (for the queue screen's Undo), or null if nothing was removed.
+     */
+    fun removeQueueItem(index: Int): RemovedQueueItem? {
+        val c = controller ?: return null
+        if (index !in 0 until c.mediaItemCount) return null
+        val removed = RemovedQueueItem(
+            index = index,
+            mediaItem = c.getMediaItemAt(index),
+            wasCurrent = index == c.currentMediaItemIndex,
+            positionMs = c.currentPosition,
+            wasPlaying = c.playWhenReady,
+        )
+        c.removeMediaItem(index)
+        return removed
+    }
+
+    /**
+     * Undo of [removeQueueItem]: re-inserts the item at its old index. [mediaItem] overrides the
+     * captured one (the UI rebuilds it from the song, since items read back through a controller
+     * may not carry their uri). If the removed track was the one playing, playback goes back to it
+     * where it left off.
+     */
+    fun restoreQueueItem(removed: RemovedQueueItem, mediaItem: MediaItem = removed.mediaItem) {
+        val c = controller ?: return
+        val wasEmpty = c.mediaItemCount == 0
+        val index = removed.index.coerceIn(0, c.mediaItemCount)
+        c.addMediaItem(index, mediaItem)
+        if (removed.wasCurrent) {
+            c.seekTo(index, removed.positionMs)
+            if (wasEmpty) c.prepare()
+            c.playWhenReady = removed.wasPlaying
+        } else if (wasEmpty) {
+            c.prepare()
+        }
     }
 
     fun clearQueue() {
@@ -480,12 +552,11 @@ class PlaybackConnection(
         scope.launch {
             try {
                 val savedIds = repository.loadQueue()
-                val songs = savedIds.mapNotNull { songsById[it] }
+                val saved = settings.loadPlaybackState()
+                val (songs, startIndex) = resolveSavedQueue(savedIds, saved?.index ?: 0, songsById)
                 if (songs.isNotEmpty()) {
                     // Resume on the track/position and with the shuffle+repeat the
                     // user left off with.
-                    val saved = settings.loadPlaybackState()
-                    val startIndex = (saved?.index ?: 0).coerceIn(0, songs.lastIndex)
                     val startPositionMs = saved?.positionMs ?: 0L
                     c.setMediaItems(songs.map { it.toMediaItem() }, startIndex, startPositionMs)
                     c.shuffleModeEnabled = saved?.shuffle ?: false
@@ -524,12 +595,54 @@ class PlaybackConnection(
 /** Prefix marking a [MediaItem] as a live radio stream rather than a library song. */
 const val RADIO_ID_PREFIX = "radio:"
 
+/**
+ * The saved queue as playable songs, plus the saved index moved onto that list. Songs no longer
+ * in the library are dropped, so the saved index (a position in the *full* saved list) has to
+ * be remapped: it lands on the same track, or the next surviving one if that track is gone.
+ * Using it unmapped resumed on a track shifted back by however many earlier songs were missing.
+ */
+internal fun <T> resolveSavedQueue(
+    savedIds: List<Long>,
+    savedIndex: Int,
+    songsById: Map<Long, T>,
+): Pair<List<T>, Int> {
+    val kept = savedIds.withIndex().mapNotNull { (i, id) -> songsById[id]?.let { i to it } }
+    val songs = kept.map { it.second }
+    val start = kept.indexOfFirst { it.first >= savedIndex }.let { if (it < 0) songs.lastIndex else it }
+    return songs to start.coerceAtLeast(0)
+}
+
+/** A queue item taken out by [PlaybackConnection.removeQueueItem], kept so the removal can be undone. */
+data class RemovedQueueItem(
+    val index: Int,
+    val mediaItem: MediaItem,
+    val wasCurrent: Boolean,
+    val positionMs: Long,
+    val wasPlaying: Boolean,
+)
+
 /** Media id for a radio [station], e.g. `radio:soma:groovesalad`. */
 fun radioMediaId(station: RadioStation): String =
     "$RADIO_ID_PREFIX${station.serviceId}:${station.id}"
 
+/** The [RadioStation] a radio [MediaItem] (see [radioMediaItem]) was built from, as far as it says. */
+private fun stationFromMediaItem(item: MediaItem): RadioStation {
+    val (serviceId, stationId) = item.mediaId.removePrefix(RADIO_ID_PREFIX).split(":", limit = 2)
+        .let { it[0] to it.getOrElse(1) { "" } }
+    val md = item.mediaMetadata
+    return RadioStation(
+        serviceId = serviceId,
+        id = stationId,
+        title = (md.station ?: md.title)?.toString().orEmpty(),
+        description = "",
+        imageUrl = md.artworkUri?.toString(),
+        playlistUrl = null,
+        streamUrl = item.localConfiguration?.uri?.toString(),
+    )
+}
+
 /** Build a live-stream [MediaItem] for a radio station (title + provider + artwork). */
-private fun radioMediaItem(station: RadioStation, streamUrl: String): MediaItem =
+internal fun radioMediaItem(station: RadioStation, streamUrl: String): MediaItem =
     MediaItem.Builder()
         .setMediaId(radioMediaId(station))
         .setUri(streamUrl)
@@ -539,6 +652,9 @@ private fun radioMediaItem(station: RadioStation, streamUrl: String): MediaItem 
                 .setStation(station.title)
                 .setArtist(com.altraplayer.mobile.data.radio.RadioService.fromId(station.serviceId).displayName)
                 .apply { station.imageUrl?.let { setArtworkUri(android.net.Uri.parse(it)) } }
+                .setIsBrowsable(false)
+                .setIsPlayable(true)
+                .setMediaType(MediaMetadata.MEDIA_TYPE_RADIO_STATION)
                 .build(),
         )
         .build()
@@ -553,7 +669,12 @@ fun Song.toMediaItem(): MediaItem =
                 .setTitle(title)
                 .setArtist(artist)
                 .setAlbumTitle(album)
-                .setArtworkUri(artworkUri)
+                // Our shareable proxy rather than MediaStore's uri, which other apps
+                // (Android Auto, other controllers) can't read.
+                .setArtworkUri(albumArtShareUri(albumId))
+                .setIsBrowsable(false)
+                .setIsPlayable(true)
+                .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
                 // Track length isn't known to the player until an item is loaded;
                 // stash it so the remote can show queue-item durations up front.
                 .setExtras(android.os.Bundle().apply { putLong("durationMs", durationMs) })

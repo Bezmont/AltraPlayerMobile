@@ -8,6 +8,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -19,12 +20,18 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.extractor.metadata.icy.IcyInfo
+import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import androidx.media3.session.MediaSessionService
+import com.altraplayer.mobile.playback.AutoBrowseTree
 import com.altraplayer.mobile.playback.EqualizerController
+import com.altraplayer.mobile.playback.ListenCounter
 import com.altraplayer.mobile.playback.RADIO_ID_PREFIX
+import com.altraplayer.mobile.playback.resolveSavedQueue
 import com.altraplayer.mobile.playback.toMediaItem
 import com.altraplayer.mobile.remote.RemoteControlServer
+import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import kotlinx.coroutines.CoroutineScope
@@ -48,9 +55,10 @@ import kotlinx.coroutines.launch
  * as long as tracks are queued as media items, it decodes ahead and
  * transitions without a gap (and honors encoder-delay/padding on MP3/AAC).
  */
-class PlaybackService : MediaSessionService() {
+class PlaybackService : MediaLibraryService() {
 
-    private var mediaSession: MediaSession? = null
+    private var mediaSession: MediaLibrarySession? = null
+    private val browseTree by lazy { AutoBrowseTree(applicationContext) }
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -108,13 +116,13 @@ class PlaybackService : MediaSessionService() {
             .build()
         player = exo
 
-        mediaSession = MediaSession.Builder(this, exo)
-            .setCallback(sessionCallback)
+        mediaSession = MediaLibrarySession.Builder(this, exo, sessionCallback)
             .build()
 
         exo.addListener(playbackErrorRecoveryListener)
         exo.addListener(icyMetadataListener)
         exo.addListener(persistListener)
+        exo.addListener(playCountListener)
 
         observeResumeSetting()
         registerHeadsetResume(exo)
@@ -126,7 +134,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     /**
-     * By default [MediaSessionService] stops itself here whenever nothing is
+     * By default [androidx.media3.session.MediaSessionService] stops itself here whenever nothing is
      * actively playing (`pauseAllPlayersAndStopSelf()`) — reasonable in general,
      * but it means swiping the app away while paused kills the process, taking
      * [registerHeadsetResume]'s in-process [AudioDeviceCallback] with it (that's
@@ -157,12 +165,16 @@ class PlaybackService : MediaSessionService() {
             val exo = player ?: return
             val badIndex = exo.currentMediaItemIndex
             val badItem = exo.currentMediaItem
-            Log.e(TAG, "player error, skipping to next item: ${error.errorCodeName}", error)
-            val nextIndex = when {
-                exo.mediaItemCount == 0 -> return
-                badIndex + 1 < exo.mediaItemCount -> badIndex + 1
-                else -> 0
-            }
+            Log.e(TAG, "player error on item $badIndex (${badItem?.mediaMetadata?.title}), skipping to next item: ${error.errorCodeName}", error)
+            if (exo.mediaItemCount == 0) return
+            // Ask the timeline rather than using badIndex + 1, which ignores shuffle:
+            // a track failing near its end looked like shuffle playing the next song
+            // in the queue. REPEAT_MODE_ALL wraps so the queue keeps moving.
+            val nextIndex = exo.currentTimeline.getNextWindowIndex(
+                badIndex,
+                Player.REPEAT_MODE_ALL,
+                exo.shuffleModeEnabled,
+            )
             // Move playback off the failed item *before* touching the playlist —
             // mutating the currently-active (still-erroring) item's period is
             // unsupported territory and previously caused this same track to
@@ -209,7 +221,7 @@ class PlaybackService : MediaSessionService() {
      * appear not to be running": the media-button broadcast is delivered to
      * Media3's manifest-declared `MediaButtonReceiver`, which starts us.
      */
-    private val sessionCallback = object : MediaSession.Callback {
+    private val sessionCallback = object : MediaLibrarySession.Callback {
         override fun onPlaybackResumption(
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo,
@@ -232,6 +244,116 @@ class PlaybackService : MediaSessionService() {
             }
             return future
         }
+
+        // --- Browsing (Android Auto and other media browsers) ---
+
+        override fun onGetLibraryRoot(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            // A "recent" root is the system asking what it could offer to resume.
+            val root = if (params?.isRecent == true) browseTree.recentRoot() else browseTree.root()
+            return Futures.immediateFuture(LibraryResult.ofItem(root, params))
+        }
+
+        override fun onGetChildren(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            parentId: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = launchFuture {
+            val all = browseTree.children(parentId)
+            if (all == null) {
+                LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)
+            } else {
+                val paged = if (pageSize in 1 until Int.MAX_VALUE) {
+                    all.drop((page.toLong() * pageSize).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()).take(pageSize)
+                } else {
+                    all
+                }
+                LibraryResult.ofItemList(paged, params)
+            }
+        }
+
+        override fun onGetItem(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            mediaId: String,
+        ): ListenableFuture<LibraryResult<MediaItem>> = launchFuture {
+            browseTree.item(mediaId)?.let { LibraryResult.ofItem(it, null) }
+                ?: LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)
+        }
+
+        /**
+         * A controller playing something. The app's own controller sends complete items
+         * (with a uri) and goes through untouched; a browser like Android Auto sends only
+         * a browse id, which [AutoBrowseTree.resolve] turns into the real queue.
+         */
+        override fun onSetMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: MutableList<MediaItem>,
+            startIndex: Int,
+            startPositionMs: Long,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val single = mediaItems.singleOrNull()
+            if (single == null || single.localConfiguration != null) {
+                return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
+            }
+            return launchFuture {
+                if (single.mediaId == AutoBrowseTree.RESUME) {
+                    return@launchFuture buildResumptionQueue()
+                        ?: throw UnsupportedOperationException("no saved queue")
+                }
+                val resolved = browseTree.resolve(single.mediaId)
+                    ?: throw UnsupportedOperationException("unknown media id ${single.mediaId}")
+                player?.let { p ->
+                    resolved.shuffle?.let { p.shuffleModeEnabled = it }
+                    if (resolved.isRadio) p.repeatMode = Player.REPEAT_MODE_OFF
+                }
+                MediaSession.MediaItemsWithStartPosition(
+                    resolved.items,
+                    resolved.startIndex,
+                    resolved.startPositionMs,
+                )
+            }
+        }
+
+        override fun onAddMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: MutableList<MediaItem>,
+        ): ListenableFuture<MutableList<MediaItem>> {
+            if (mediaItems.all { it.localConfiguration != null }) {
+                return Futures.immediateFuture(mediaItems)
+            }
+            return launchFuture {
+                mediaItems.mapNotNull { item ->
+                    if (item.localConfiguration != null) item else browseTree.songItemFor(item.mediaId)
+                }.toMutableList()
+            }
+        }
+    }
+
+    /** Runs [block] on the service scope (main thread) and hands back its result as a future. */
+    private fun <T> launchFuture(block: suspend () -> T): ListenableFuture<T> {
+        val future = SettableFuture.create<T>()
+        serviceScope.launch {
+            try {
+                future.set(block())
+            } catch (ex: Exception) {
+                if (ex is kotlinx.coroutines.CancellationException) {
+                    future.cancel(false)
+                } else {
+                    Log.w(TAG, "library request failed: ${ex.message}")
+                    future.setException(ex)
+                }
+            }
+        }
+        return future
     }
 
     /**
@@ -255,12 +377,11 @@ class PlaybackService : MediaSessionService() {
             relativePath = appSettings.musicFolderRelativePath,
             absolutePath = appSettings.musicFolderAbsolutePath,
         )
-        val songById = snapshot.songs.associateBy { it.id }
-        val songs = savedIds.mapNotNull { songById[it] }
+        val saved = settings.loadPlaybackState()
+        val (songs, startIndex) =
+            resolveSavedQueue(savedIds, saved?.index ?: 0, snapshot.songs.associateBy { it.id })
         if (songs.isEmpty()) return null
 
-        val saved = settings.loadPlaybackState()
-        val startIndex = (saved?.index ?: 0).coerceIn(0, songs.lastIndex)
         val startPositionMs = saved?.positionMs ?: 0L
 
         // Shuffle/repeat aren't part of MediaItemsWithStartPosition; apply them to
@@ -297,6 +418,40 @@ class PlaybackService : MediaSessionService() {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             _icyTitle.value = null
         }
+    }
+
+    // --- Play counts ---
+
+    /**
+     * Counts a play once a track has been playing for half its length ([ListenCounter]). Lives on
+     * the real player, like [persistListener], so playback the UI never saw (a Bluetooth cold
+     * start) still counts. Checked on track change and pause, and each [positionTicker] tick.
+     */
+    private val listenCounter = ListenCounter { SystemClock.elapsedRealtime() }
+
+    private val playCountListener = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            val p = player ?: return
+            val hint = mediaItem?.mediaMetadata?.extras?.getLong("durationMs") ?: 0L
+            val duration = if (hint > 0) hint else p.duration.takeIf { it != C.TIME_UNSET } ?: 0L
+            recordPlay(listenCounter.onItemChanged(mediaItem?.mediaId, duration, p.isPlaying))
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            recordPlay(listenCounter.onIsPlayingChanged(isPlaying))
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val d = player?.duration ?: return
+            if (playbackState == Player.STATE_READY && d != C.TIME_UNSET) listenCounter.onDurationKnown(d)
+        }
+    }
+
+    /** Radio ids aren't song ids, so a stream never counts (it has no length anyway). */
+    private fun recordPlay(mediaId: String?) {
+        val songId = mediaId?.toLongOrNull() ?: return
+        val repo = applicationContext.appContainer.musicRepository
+        persistScope.launch { repo.incrementPlayCount(songId) }
     }
 
     // --- Resume-point persistence ---
@@ -399,6 +554,7 @@ class PlaybackService : MediaSessionService() {
         override fun run() {
             val p = player
             if (p?.isPlaying == true) {
+                recordPlay(listenCounter.check())
                 remoteServer?.broadcastStatus()
                 if (++persistTick % PERSIST_EVERY_TICKS == 0) persistPlaybackState(p)
             }
@@ -542,7 +698,7 @@ class PlaybackService : MediaSessionService() {
         else -> false
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
         mediaSession
 
     override fun onDestroy() {
@@ -550,6 +706,7 @@ class PlaybackService : MediaSessionService() {
         player?.let {
             persistPlaybackState(it)
             it.removeListener(persistListener)
+            it.removeListener(playCountListener)
         }
         stopRemote()
         player?.removeListener(remoteBroadcastListener)

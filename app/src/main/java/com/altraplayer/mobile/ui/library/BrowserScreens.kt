@@ -1,6 +1,18 @@
 package com.altraplayer.mobile.ui.library
 
 import android.content.res.Configuration
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import com.altraplayer.mobile.data.model.Playlist
+import com.altraplayer.mobile.data.model.PlaylistSource
+import com.altraplayer.mobile.data.playlist.PlaylistM3u
+import com.altraplayer.mobile.data.resolveFolderSelection
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -504,22 +516,109 @@ fun GenresScreen(
 fun PlaylistsScreen(
     library: LibraryViewModel,
     onOpenSmart: (SmartPlaylist) -> Unit,
-    onOpenUser: (Long) -> Unit,
+    onOpenPlaylist: (key: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val playlists by library.playlists.collectAsStateWithLifecycle()
+    val fileState by library.libraryPlaylistState.collectAsStateWithLifecycle()
+    val settings by library.settings.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
+    // Coming back from a sync app (or the desktop pushing a change) shows up without a rescan.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { library.refreshLibraryPlaylists() }
+
+    // Re-picking the same folder is how an existing (read-only) grant is upgraded to read/write.
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) resolveFolderSelection(context, uri)?.let { library.setMusicFolder(it) }
+    }
+
+    val fromFolder = playlists.filter { it.source == PlaylistSource.LIBRARY }
+    val onPhone = playlists.filter { it.source == PlaylistSource.PHONE }
+    val folderName = settings.musicFolderName ?: "music folder"
+
     Column(modifier.fillMaxSize()) {
         BrowseHeader(
             countText = "${playlists.size} playlists",
             onShuffleAll = { library.shuffleAllPlaylists() },
         )
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
-        item {
-            Text(
-                "Auto playlists",
-                style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp),
+        if (fileState.available) {
+            item {
+                SectionTitle("Library playlists", top = 12)
+                Text(
+                    "Files in $folderName/${PlaylistM3u.FOLDER_NAME}, shared with AltraPlayer on desktop",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            }
+            if (!fileState.writable) {
+                item {
+                    Notice(
+                        "Read-only. Allow Altra Player to edit the music folder (pick the same folder " +
+                            "again) and changes here will be saved to the playlist files.",
+                        action = "Allow editing" to {
+                            folderPicker.launch(settings.musicFolderUri?.let(Uri::parse))
+                        },
+                    )
+                }
+            }
+            if (fileState.entriesOutsideFolder) {
+                item {
+                    Notice(
+                        "Some songs in these playlists are outside \"$folderName\", so they show as " +
+                            "missing. Choose the library's top folder (the one that holds " +
+                            "${PlaylistM3u.FOLDER_NAME}) to include them.",
+                    )
+                }
+            }
+            if (fromFolder.isEmpty()) {
+                item { EmptyNote("No playlist files yet. New playlists are saved here.") }
+            }
+            items(fromFolder, key = { it.key }) { pl ->
+                MediaRow(
+                    artworkUri = pl.artworkUri,
+                    title = pl.name,
+                    subtitle = playlistSubtitle(pl),
+                    onClick = { onOpenPlaylist(pl.key) },
+                )
+            }
+        }
+
+        if (onPhone.isNotEmpty() || !fileState.available) {
+            item {
+                SectionTitle(if (fileState.available) "On this phone" else "Your playlists", top = if (fileState.available) 16 else 12)
+            }
+        }
+        if (onPhone.isNotEmpty() && fileState.available && fileState.writable && !settings.phonePlaylistExportDismissed) {
+            item {
+                Notice(
+                    "These playlists are only on this phone. Save them to $folderName/" +
+                        "${PlaylistM3u.FOLDER_NAME} so they sync with desktop?",
+                    action = "Save to folder" to { library.exportPhonePlaylists() },
+                    secondary = "Not now" to { library.dismissPhonePlaylistExport() },
+                )
+            }
+        }
+        if (onPhone.isEmpty() && !fileState.available) {
+            item {
+                EmptyNote(
+                    if (settings.hasMusicFolder) "No playlists yet."
+                    else "No playlists yet. Choose a music folder in Settings to see its Playlists folder.",
+                )
+            }
+        }
+        items(onPhone, key = { it.key }) { pl ->
+            MediaRow(
+                artworkUri = pl.artworkUri,
+                title = pl.name,
+                subtitle = playlistSubtitle(pl),
+                onClick = { onOpenPlaylist(pl.key) },
             )
+        }
+
+        item {
+            SectionTitle("Auto playlists", top = 16)
         }
         items(SmartPlaylist.entries, key = { "smart_${it.key}" }) { smart ->
             MediaRow(
@@ -529,31 +628,58 @@ fun PlaylistsScreen(
                 onClick = { onOpenSmart(smart) },
             )
         }
-        item {
+        }
+    }
+}
+
+private fun playlistSubtitle(pl: Playlist): String = buildString {
+    append("${pl.songCount} songs")
+    if (pl.missingCount > 0) append(" • ${pl.missingCount} missing")
+}
+
+@Composable
+private fun SectionTitle(text: String, top: Int) {
+    Text(
+        text,
+        style = MaterialTheme.typography.titleSmall,
+        modifier = Modifier.padding(start = 16.dp, top = top.dp, bottom = 4.dp),
+    )
+}
+
+@Composable
+private fun EmptyNote(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(16.dp),
+    )
+}
+
+/** An inline explanation card with up to two actions. */
+@Composable
+private fun Notice(
+    text: String,
+    action: Pair<String, () -> Unit>? = null,
+    secondary: Pair<String, () -> Unit>? = null,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+    ) {
+        Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = if (action == null) 12.dp else 4.dp)) {
             Text(
-                "Your playlists",
-                style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp),
+                text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(end = 8.dp),
             )
-        }
-        if (playlists.isEmpty()) {
-            item {
-                Text(
-                    "No playlists yet. Tap + to create one.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(16.dp),
-                )
+            if (action != null) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    if (secondary != null) TextButton(onClick = secondary.second) { Text(secondary.first) }
+                    TextButton(onClick = action.second) { Text(action.first) }
+                }
             }
-        }
-        items(playlists, key = { it.id }) { pl ->
-            MediaRow(
-                artworkUri = pl.artworkUri,
-                title = pl.name,
-                subtitle = "${pl.songCount} songs",
-                onClick = { onOpenUser(pl.id) },
-            )
-        }
         }
     }
 }

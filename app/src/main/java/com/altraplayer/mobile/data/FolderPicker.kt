@@ -18,17 +18,22 @@ data class FolderSelection(
 
 /**
  * Turn a Storage Access Framework tree uri (from ACTION_OPEN_DOCUMENT_TREE)
- * into a [FolderSelection], and persist read access so it survives reboots.
+ * into a [FolderSelection], and persist read/write access so it survives reboots.
  *
  * Works for primary shared storage; secondary volumes (SD cards) are handled
  * best-effort since MediaStore's primary collection may not index them.
  */
 fun resolveFolderSelection(context: Context, treeUri: Uri): FolderSelection? {
+    // Read+write so library playlists (<folder>/Playlists/*.m3u8) can be edited; fall back to
+    // read-only if the provider won't grant write, which leaves those playlists read-only.
+    val resolver = context.contentResolver
     runCatching {
-        context.contentResolver.takePersistableUriPermission(
+        resolver.takePersistableUriPermission(
             treeUri,
-            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
         )
+    }.recoverCatching {
+        resolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 
     val docId = DocumentsContract.getTreeDocumentId(treeUri)

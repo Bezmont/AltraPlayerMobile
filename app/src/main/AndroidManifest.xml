@@ -41,16 +41,31 @@
             </intent-filter>
         </activity>
 
-        <!-- The audio engine host. MediaSessionService keeps ExoPlayer alive
-             in the background and exposes media controls to the system. -->
+        <!-- The audio engine host. A MediaLibraryService keeps ExoPlayer alive
+             in the background, exposes media controls to the system, and serves
+             the browse tree Android Auto shows (AutoBrowseTree). The legacy
+             MediaBrowserService action is what Android Auto looks for. -->
         <service
             android:name=".PlaybackService"
             android:exported="true"
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
-                <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="androidx.media3.session.MediaLibraryService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
+
+        <!-- Android Auto: this is a media app. -->
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
+
+        <!-- Album art other apps (Android Auto) can read; MediaStore's needs a
+             permission they don't hold. Read-only, album art only. -->
+        <provider
+            android:name=".playback.AlbumArtProvider"
+            android:authorities="${applicationId}.albumart"
+            android:exported="true" />
 
         <!-- Receives media-button broadcasts (Bluetooth/wired play, Android Auto,
              the resumable media notification). This is what lets the system

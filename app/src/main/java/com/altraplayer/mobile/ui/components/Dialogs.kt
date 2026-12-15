@@ -23,6 +23,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.altraplayer.mobile.data.model.Playlist
+import com.altraplayer.mobile.data.model.PlaylistSource
 
 /** Prompt for a playlist name. [initial] pre-fills for rename. */
 @Composable
@@ -63,9 +64,11 @@ fun NamePlaylistDialog(
 fun AddToPlaylistDialog(
     playlists: List<Playlist>,
     onDismiss: () -> Unit,
-    onSelect: (Long) -> Unit,
+    onSelect: (Playlist) -> Unit,
     onCreateNew: () -> Unit,
 ) {
+    // A library playlist is read-only until the folder grant includes write access.
+    val choices = playlists.filter { it.editable }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add to playlist") },
@@ -77,11 +80,14 @@ fun AddToPlaylistDialog(
                     modifier = Modifier.clickable { onCreateNew() },
                 )
                 LazyColumn(Modifier.heightIn(max = 320.dp)) {
-                    items(playlists, key = { it.id }) { pl ->
+                    items(choices, key = { it.key }) { pl ->
                         ListItem(
                             headlineContent = { Text(pl.name) },
-                            supportingContent = { Text("${pl.songCount} songs") },
-                            modifier = Modifier.clickable { onSelect(pl.id) },
+                            supportingContent = {
+                                val where = if (pl.source == PlaylistSource.PHONE) " • on this phone" else ""
+                                Text("${pl.songCount} songs$where")
+                            },
+                            modifier = Modifier.clickable { onSelect(pl) },
                         )
                     }
                 }

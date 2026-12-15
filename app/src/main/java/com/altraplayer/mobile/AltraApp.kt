@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import com.altraplayer.mobile.data.MusicRepository
 import com.altraplayer.mobile.data.SettingsRepository
+import com.altraplayer.mobile.data.playlist.LibraryPlaylistStore
 import com.altraplayer.mobile.data.radio.RadioRepository
 import com.altraplayer.mobile.playback.PlaybackConnection
 
@@ -26,6 +27,7 @@ class AltraApp : Application() {
 /** Manual dependency container — small enough that a DI framework is overkill. */
 class AppContainer(context: Context) {
     val musicRepository = MusicRepository(context)
+    val libraryPlaylists = LibraryPlaylistStore(context)
     val settingsRepository = SettingsRepository(context)
     val radioRepository = RadioRepository()
     val playbackConnection = PlaybackConnection(context, musicRepository, settingsRepository, radioRepository)

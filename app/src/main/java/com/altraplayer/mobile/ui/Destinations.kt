@@ -38,7 +38,8 @@ object Routes {
     fun album(id: Long) = "album/$id"
     fun artist(id: Long) = "artist/$id"
     fun genre(id: Long) = "genre/$id"
-    fun userPlaylist(id: Long) = "playlist/user:$id"
+    /** [key] is a `Playlist.key`: "user:<id>" (Room) or "file:<id>" (library folder file). */
+    fun playlist(key: String) = "playlist/$key"
     fun smartPlaylist(smart: SmartPlaylist) = "playlist/smart:${smart.key}"
 }
 
