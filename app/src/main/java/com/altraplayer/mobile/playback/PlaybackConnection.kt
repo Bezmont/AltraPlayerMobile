@@ -6,6 +6,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.altraplayer.mobile.PlaybackService
@@ -15,6 +16,7 @@ import com.altraplayer.mobile.data.model.Song
 import com.altraplayer.mobile.data.radio.RadioRepository
 import com.altraplayer.mobile.data.radio.RadioService
 import com.altraplayer.mobile.data.radio.RadioStation
+import com.altraplayer.mobile.playback.radiobuffer.RadioRewind
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import kotlinx.coroutines.CoroutineScope
@@ -75,6 +77,10 @@ class PlaybackConnection(
 
     private val _durationMs = MutableStateFlow(0L)
     val durationMs = _durationMs.asStateFlow()
+
+    /** Place in the radio rewind buffer; null unless a buffered station is loaded. */
+    private val _radioRewind = MutableStateFlow<RadioRewind?>(null)
+    val radioRewind = _radioRewind.asStateFlow()
 
     private val _shuffleEnabled = MutableStateFlow(false)
     val shuffleEnabled = _shuffleEnabled.asStateFlow()
@@ -207,6 +213,7 @@ class PlaybackConnection(
                 controller?.let { c ->
                     _positionMs.value = c.currentPosition.coerceAtLeast(0)
                     _durationMs.value = c.duration.coerceAtLeast(0)
+                    updateRadioRewind(c)
                 }
                 delay(500)
             }
@@ -253,6 +260,7 @@ class PlaybackConnection(
         // snaps the progress bar to the end.
         _positionMs.value = c.currentPosition.coerceAtLeast(0)
         _durationMs.value = c.duration.coerceAtLeast(0)
+        updateRadioRewind(c)
         _queueMediaIds.value = buildList {
             for (i in 0 until c.mediaItemCount) {
                 add(c.getMediaItemAt(i).mediaId)
@@ -275,7 +283,39 @@ class PlaybackConnection(
         }
     }
 
+    /** Where "live" is in the current window, or null if this isn't a rewindable station. */
+    private fun radioLivePosition(c: MediaController): Long? {
+        if (c.currentMediaItem?.mediaId?.startsWith(RADIO_ID_PREFIX) != true) return null
+        // An unbuffered station (buffer set to 0) isn't seekable.
+        if (!c.isCurrentMediaItemLive || !c.isCurrentMediaItemSeekable) return null
+        return c.currentTimeline.getWindow(c.currentMediaItemIndex, Timeline.Window()).defaultPositionMs
+    }
+
+    private fun updateRadioRewind(
+        c: MediaController,
+        // No state yet means the station has only just started, which is live.
+        wasLive: Boolean = _radioRewind.value?.isLive ?: true,
+    ) {
+        _radioRewind.value = radioLivePosition(c)?.let { RadioRewind.of(c.currentPosition, it, wasLive) }
+    }
+
     // --- Commands ---
+
+    /** Play the station from [behindLiveMs] ago; 0 is live. */
+    fun seekRadio(behindLiveMs: Long) {
+        val c = controller ?: return
+        val live = radioLivePosition(c) ?: return
+        val target = RadioRewind.positionFor(behindLiveMs, live)
+        if (target == null) c.seekToDefaultPosition() else c.seekTo(target)
+        updateRadioRewind(c, wasLive = target == null)
+    }
+
+    /** Step through the radio buffer; negative goes back. */
+    fun skipRadio(deltaMs: Long) {
+        val c = controller ?: return
+        val live = radioLivePosition(c) ?: return
+        seekRadio(live - c.currentPosition - deltaMs)
+    }
 
     /** Replace the queue with [songs] and start playing at [startIndex]. */
     fun playSongs(songs: List<Song>, startIndex: Int) {
@@ -315,6 +355,7 @@ class PlaybackConnection(
         c.repeatMode = Player.REPEAT_MODE_OFF
         _radioTrackTitle.value = null
         _currentRadioStation.value = station
+        _radioRewind.value = null
         _hasRadioStationToResume.value = true
         c.setMediaItem(radioMediaItem(station, streamUrl))
         c.prepare()
@@ -417,7 +458,23 @@ class PlaybackConnection(
 
     fun togglePlayPause() {
         val c = controller ?: return
-        if (c.playWhenReady) c.pause() else c.play()
+        // An idle player (failed or dropped stream) can still have playWhenReady set; the button
+        // shows "play" then, so act on that and re-prepare.
+        if (c.playbackState == Player.STATE_IDLE) {
+            c.prepare()
+            c.play()
+        } else if (c.playWhenReady) {
+            c.pause()
+        } else {
+            c.play()
+        }
+    }
+
+    /** Make sure the loaded item is playing, without restarting it. */
+    fun resume() {
+        val c = controller ?: return
+        if (c.playbackState == Player.STATE_IDLE) c.prepare()
+        c.play()
     }
 
     fun next() {

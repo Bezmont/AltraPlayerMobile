@@ -90,8 +90,16 @@ class RadioViewModel(app: Application) : AndroidViewModel(app) {
         return list
     }
 
-    /** Resolve [station]'s stream URL (off the main thread) and start playing it. */
+    /**
+     * Resolve [station]'s stream URL (off the main thread) and start playing it. The station
+     * already loaded just resumes: starting it afresh would throw away its rewind buffer.
+     */
     fun play(station: RadioStation) {
+        val current = playback.currentRadioStation.value
+        if (current != null && favoriteKey(current) == favoriteKey(station)) {
+            playback.resume()
+            return
+        }
         viewModelScope.launch {
             val url = repo.resolveStream(station)
             if (url != null) {

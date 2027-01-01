@@ -17,6 +17,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.Button
@@ -78,6 +80,7 @@ fun RadioScreen(
     val playback = LocalPlayback.current
     val currentStation by playback.currentRadioStation.collectAsStateWithLifecycle()
     val radioTrackTitle by playback.radioTrackTitle.collectAsStateWithLifecycle()
+    val isPlaying by playback.isPlaying.collectAsStateWithLifecycle()
     // Anything loaded (station or library track) means the mini player is showing.
     val currentMediaId by playback.currentMediaId.collectAsStateWithLifecycle()
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -133,13 +136,13 @@ fun RadioScreen(
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     if (favStations.isNotEmpty()) {
                         sectionHeader("Favorites")
-                        stationRows(favStations, favorites, currentStation?.id, radio) { station ->
+                        stationRows(favStations, favorites, currentStation?.id, isPlaying, radio) { station ->
                             radio.play(station)
                             openStation(station)
                         }
                         sectionHeader("All stations")
                     }
-                    stationRows(otherStations, favorites, currentStation?.id, radio) { station ->
+                    stationRows(otherStations, favorites, currentStation?.id, isPlaying, radio) { station ->
                         radio.play(station)
                         openStation(station)
                     }
@@ -159,7 +162,7 @@ fun RadioScreen(
         Row(modifier.fillMaxSize()) {
             browser(Modifier.weight(1f).fillMaxHeight())
             Box(Modifier.weight(1f).fillMaxHeight().padding(bottom = miniReserve)) {
-                CurrentStationPane(currentStation, radioTrackTitle)
+                CurrentStationPane(currentStation, radioTrackTitle, isPlaying, onTogglePlayPause = playback::togglePlayPause)
             }
         }
     }
@@ -171,7 +174,12 @@ fun RadioScreen(
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun CurrentStationPane(station: RadioStation?, trackTitle: String?) {
+private fun CurrentStationPane(
+    station: RadioStation?,
+    trackTitle: String?,
+    isPlaying: Boolean,
+    onTogglePlayPause: () -> Unit,
+) {
     if (station == null) {
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Text(
@@ -213,6 +221,18 @@ private fun CurrentStationPane(station: RadioStation?, trackTitle: String?) {
             textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().padding(top = 4.dp).basicMarquee(),
         )
+        PlayPauseButton(isPlaying, onTogglePlayPause)
+    }
+}
+
+@Composable
+private fun PlayPauseButton(isPlaying: Boolean, onClick: () -> Unit) {
+    IconButton(onClick = onClick) {
+        Icon(
+            if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+            contentDescription = if (isPlaying) "Pause" else "Play",
+            tint = MaterialTheme.colorScheme.primary,
+        )
     }
 }
 
@@ -228,11 +248,12 @@ private fun LazyListScope.sectionHeader(text: String) {
     }
 }
 
-/** Station rows with a trailing favorite (star) toggle. */
+/** Station rows with a trailing favorite (star) toggle, plus play/pause on the current one. */
 private fun LazyListScope.stationRows(
     stations: List<RadioStation>,
     favorites: Set<String>,
     selectedId: String?,
+    isPlaying: Boolean,
     radio: RadioViewModel,
     onClick: (RadioStation) -> Unit,
 ) {
@@ -245,6 +266,9 @@ private fun LazyListScope.stationRows(
             selected = station.id == selectedId,
             onClick = { onClick(station) },
             trailingContent = {
+                if (station.id == selectedId) {
+                    PlayPauseButton(isPlaying, onClick = radio.playback::togglePlayPause)
+                }
                 IconButton(onClick = { radio.toggleFavorite(station) }) {
                     Icon(
                         if (isFav) Icons.Filled.Star else Icons.Outlined.StarBorder,

@@ -15,6 +15,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
 
+    <!-- Keep recording radio through a pause with the screen off -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
     <!-- Bind the LAN WebSocket socket for the remote-control server -->
     <uses-permission android:name="android.permission.INTERNET" />
 

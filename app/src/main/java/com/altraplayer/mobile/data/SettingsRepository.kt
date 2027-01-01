@@ -63,10 +63,20 @@ data class AppSettings(
     val eqPresetName: String = "",
     /** The one-time "save phone-only playlists to the library folder" offer was declined. */
     val phonePlaylistExportDismissed: Boolean = false,
+    /** Minutes of radio kept for rewinding while a station plays; 0 = no buffer. */
+    val radioBufferMinutes: Int = 30,
+    /**
+     * While charging with the app on screen, minutes to keep the screen on after the last
+     * touch: 0 = follow Android's timeout, [KEEP_SCREEN_ALWAYS] = never turn off.
+     */
+    val keepScreenOnMinutes: Int = 0,
 ) {
     val hasMusicFolder: Boolean
         get() = musicFolderRelativePath != null || musicFolderAbsolutePath != null
 }
+
+/** [AppSettings.keepScreenOnMinutes] value for "always on". */
+const val KEEP_SCREEN_ALWAYS = -1
 
 /** Persisted playback state for resume-on-relaunch. */
 data class SavedPlayback(
@@ -108,6 +118,8 @@ class SettingsRepository(private val context: Context) {
         val EQ_BAND_LEVELS = stringPreferencesKey("eq_band_levels")
         val EQ_PRESET_NAME = stringPreferencesKey("eq_preset_name")
         val PHONE_PLAYLIST_EXPORT_DISMISSED = booleanPreferencesKey("phone_playlist_export_dismissed")
+        val RADIO_BUFFER_MINUTES = intPreferencesKey("radio_buffer_minutes")
+        val KEEP_SCREEN_ON_MINUTES = intPreferencesKey("keep_screen_on_minutes")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -140,6 +152,8 @@ class SettingsRepository(private val context: Context) {
                 ?: emptyList(),
             eqPresetName = prefs[Keys.EQ_PRESET_NAME] ?: "",
             phonePlaylistExportDismissed = prefs[Keys.PHONE_PLAYLIST_EXPORT_DISMISSED] ?: false,
+            radioBufferMinutes = (prefs[Keys.RADIO_BUFFER_MINUTES] ?: 30).coerceIn(0, 60),
+            keepScreenOnMinutes = prefs[Keys.KEEP_SCREEN_ON_MINUTES] ?: 0,
         )
     }
 
@@ -175,6 +189,12 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setArtworkZoomEnabled(enabled: Boolean) =
         edit { it[Keys.ARTWORK_ZOOM] = enabled }
+
+    suspend fun setRadioBufferMinutes(minutes: Int) =
+        edit { it[Keys.RADIO_BUFFER_MINUTES] = minutes }
+
+    suspend fun setKeepScreenOnMinutes(minutes: Int) =
+        edit { it[Keys.KEEP_SCREEN_ON_MINUTES] = minutes }
 
     // --- Remote control ---
     /** Enable/disable the remote server; generates a pairing token on first enable. */

@@ -7,9 +7,8 @@ import android.util.Base64
 import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
-import androidx.media3.common.Metadata
 import androidx.media3.common.Player
-import androidx.media3.extractor.metadata.icy.IcyInfo
+import com.altraplayer.mobile.PlaybackService
 import com.altraplayer.mobile.playback.PlaybackConnection
 import com.altraplayer.mobile.playback.RADIO_ID_PREFIX
 import org.java_websocket.WebSocket
@@ -103,41 +102,9 @@ class RemoteControlServer(
         }
     }
 
-    // Live "Artist - Title" parsed from the current radio stream's ICY metadata,
-    // mirroring PlaybackConnection's own ICY listener (this server wraps the same
-    // ExoPlayer instance directly, so it needs its own listener rather than
-    // reusing that one). Cleared on every media item change so a stale title from
-    // a previous station/song never leaks into a fresh one.
-    @Volatile private var radioIcyTitle: String? = null
-
-    private val metadataListener = object : Player.Listener {
-        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            radioIcyTitle = null
-        }
-
-        override fun onMetadata(metadata: Metadata) {
-            if (player.currentMediaItem?.mediaId?.startsWith(RADIO_ID_PREFIX) != true) return
-            for (i in 0 until metadata.length()) {
-                (metadata.get(i) as? IcyInfo)?.title?.takeIf { it.isNotBlank() }?.let {
-                    radioIcyTitle = it
-                }
-            }
-        }
-    }
-
     init {
         isReuseAddr = true
         connectionLostTimeout = 30 // seconds; sends pings to keep NAT/socket alive
-        // Constructed off the player's application thread (see PlaybackService's
-        // restart thread), so marshal the listener registration like every other
-        // player touch in this class.
-        postMain { player.addListener(metadataListener) }
-    }
-
-    /** Detach from [player] before this server is discarded, so restarts don't stack listeners. */
-    override fun stop(timeout: Int) {
-        postMain { player.removeListener(metadataListener) }
-        super.stop(timeout)
     }
 
     override fun onStart() {
@@ -272,10 +239,14 @@ class RemoteControlServer(
         val value = if (msg.has("value")) msg.optDouble("value") else null
         postMain {
             when (action) {
-                "play" -> player.play()
+                "play" -> play()
                 "pause" -> player.pause()
-                "toggle" -> if (player.isPlaying) player.pause() else player.play()
-                "stop" -> { player.pause(); player.seekTo(0) }
+                "toggle" -> if (player.isPlaying) player.pause() else play()
+                "stop" -> {
+                    player.pause()
+                    // The start of a radio buffer is the oldest audio in it; "stopped" means live.
+                    if (player.isCurrentMediaItemLive) player.seekToDefaultPosition() else player.seekTo(0)
+                }
                 "next" -> player.seekToNextMediaItem()
                 "previous", "prev" -> player.seekToPreviousMediaItem()
                 "playindex" -> value?.let {
@@ -308,6 +279,12 @@ class RemoteControlServer(
             // Acknowledge with resulting state so the remote UI updates promptly.
             sendToAuthed(buildStatus(), Channel.Status)
         }
+    }
+
+    /** Play, re-preparing a player left idle by an error or a discarded radio buffer. */
+    private fun play() {
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        player.play()
     }
 
     private fun handleArt(conn: WebSocket, id: String) {
@@ -348,7 +325,7 @@ class RemoteControlServer(
         val (track, artist) = if (noStationLoaded) {
             "No station loaded" to ""
         } else if (isRadio) {
-            val icy = radioIcyTitle
+            val icy = PlaybackService.icyTitle.value
             val separatorIndex = icy?.indexOf(" - ") ?: -1
             when {
                 separatorIndex > 0 -> icy!!.substring(0, separatorIndex).trim() to icy.substring(separatorIndex + 3).trim()

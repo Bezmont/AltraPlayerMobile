@@ -433,6 +433,8 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     fun setQueuePickDisablesShuffle(enabled: Boolean) = viewModelScope.launch { settingsRepo.setQueuePickDisablesShuffle(enabled) }
     fun setQueueReorderDisablesShuffle(enabled: Boolean) = viewModelScope.launch { settingsRepo.setQueueReorderDisablesShuffle(enabled) }
     fun setArtworkZoomEnabled(enabled: Boolean) = viewModelScope.launch { settingsRepo.setArtworkZoomEnabled(enabled) }
+    fun setRadioBufferMinutes(minutes: Int) = viewModelScope.launch { settingsRepo.setRadioBufferMinutes(minutes) }
+    fun setKeepScreenOnMinutes(minutes: Int) = viewModelScope.launch { settingsRepo.setKeepScreenOnMinutes(minutes) }
 
     fun setRemoteEnabled(enabled: Boolean) = viewModelScope.launch { settingsRepo.setRemoteEnabled(enabled) }
     fun regenerateRemoteToken() = viewModelScope.launch { settingsRepo.regenerateRemoteToken() }

@@ -13,12 +13,15 @@ import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Metadata
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.BehindLiveWindowException
 import androidx.media3.extractor.metadata.icy.IcyInfo
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
@@ -27,6 +30,7 @@ import com.altraplayer.mobile.playback.AutoBrowseTree
 import com.altraplayer.mobile.playback.EqualizerController
 import com.altraplayer.mobile.playback.ListenCounter
 import com.altraplayer.mobile.playback.RADIO_ID_PREFIX
+import com.altraplayer.mobile.playback.radiobuffer.RadioBuffer
 import com.altraplayer.mobile.playback.resolveSavedQueue
 import com.altraplayer.mobile.playback.toMediaItem
 import com.altraplayer.mobile.remote.RemoteControlServer
@@ -72,6 +76,7 @@ class PlaybackService : MediaLibraryService() {
     private var sawInitialDevices = false
 
     private var equalizerController: EqualizerController? = null
+    private var radioBuffer: RadioBuffer? = null
 
     // --- Remote control ---
     private var player: ExoPlayer? = null
@@ -103,7 +108,16 @@ class PlaybackService : MediaLibraryService() {
                 .build()
         }
 
+        val buffer = RadioBuffer(this)
+        radioBuffer = buffer
+        serviceScope.launch {
+            applicationContext.appContainer.settingsRepository.settings.collect {
+                buffer.minutes = it.radioBufferMinutes
+            }
+        }
+
         val exo = ExoPlayer.Builder(this, renderersFactory)
+            .setMediaSourceFactory(buffer)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -116,11 +130,12 @@ class PlaybackService : MediaLibraryService() {
             .build()
         player = exo
 
-        mediaSession = MediaLibrarySession.Builder(this, exo, sessionCallback)
+        mediaSession = MediaLibrarySession.Builder(this, SessionPlayer(exo), sessionCallback)
             .build()
 
         exo.addListener(playbackErrorRecoveryListener)
         exo.addListener(icyMetadataListener)
+        exo.addListener(radioBufferListener)
         exo.addListener(persistListener)
         exo.addListener(playCountListener)
 
@@ -145,8 +160,27 @@ class PlaybackService : MediaLibraryService() {
      * players like PlayerPro (which always show a notification, even paused)
      * behave. Trade-off: a persistent low-priority notification/process even
      * while idle, same as Spotify/YouTube Music.
+     *
+     * The exception is a paused radio station: swiping away then means "done with it", so its
+     * recording ends rather than using data for up to the length of the buffer.
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
+        val exo = player ?: return
+        if (isRadio(exo) && !exo.playWhenReady && radioBuffer?.recording != null) discardRadioBuffer(exo)
+    }
+
+    /**
+     * Drops the recording but leaves the station loaded, so a later play reconnects at live. The
+     * items are set again because the current source is tied to the recording being deleted; the
+     * new one stays idle until something prepares the player.
+     */
+    private fun discardRadioBuffer(exo: ExoPlayer) {
+        Log.i(TAG, "app swiped away with radio paused, discarding its buffer")
+        val items = (0 until exo.mediaItemCount).map { exo.getMediaItemAt(it) }
+        val index = exo.currentMediaItemIndex
+        exo.stop()
+        radioBuffer?.release()
+        exo.setMediaItems(items, index, C.TIME_UNSET)
     }
 
     /**
@@ -163,6 +197,10 @@ class PlaybackService : MediaLibraryService() {
     private val playbackErrorRecoveryListener = object : Player.Listener {
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
             val exo = player ?: return
+            if (isRadio(exo) && radioBuffer?.recording != null) {
+                recoverBufferedRadio(exo, error)
+                return
+            }
             val badIndex = exo.currentMediaItemIndex
             val badItem = exo.currentMediaItem
             Log.e(TAG, "player error on item $badIndex (${badItem?.mediaMetadata?.title}), skipping to next item: ${error.errorCodeName}", error)
@@ -207,6 +245,92 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
         }
+    }
+
+    // --- Radio buffer ---
+
+    /**
+     * What the media session drives. Identical to the ExoPlayer except that "previous" on
+     * buffered radio steps back a little; the default would jump to the start of the
+     * buffer, up to an hour ago. ("Next" already means "go to live" for a live stream.)
+     */
+    private inner class SessionPlayer(private val exo: ExoPlayer) : ForwardingPlayer(exo) {
+        override fun seekToPrevious() {
+            if (isRadio(exo) && radioBuffer?.recording != null) {
+                exo.seekTo((exo.currentPosition - RADIO_STEP_BACK_MS).coerceAtLeast(0))
+            } else {
+                super.seekToPrevious()
+            }
+        }
+    }
+
+    /** Ties the recording's lifetime to the radio item, and restarts it when playback resumes. */
+    private val radioBufferListener = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (mediaItem?.mediaId?.startsWith(RADIO_ID_PREFIX) == true) {
+                // Not left to the state callback below: switching stations while the last one
+                // is still buffering changes neither state nor playWhenReady.
+                // An idle, paused player isn't about to play (see discardRadioBuffer).
+                val p = player ?: return
+                if (p.playWhenReady || p.playbackState != Player.STATE_IDLE) radioBuffer?.recording?.start()
+            } else {
+                radioBuffer?.release()
+            }
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (playWhenReady) radioBuffer?.recording?.start()
+        }
+
+        // Covers prepare() on an idle player: first use, after an error, after a discard.
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val rec = radioBuffer?.recording ?: return
+            if (playbackState == Player.STATE_BUFFERING && (player?.playWhenReady == true || rec.isEmpty)) rec.start()
+        }
+    }
+
+    private var lastRadioRecoveryAt = 0L
+
+    /**
+     * Most often: resumed after a pause that outlasted the buffer, so the position fell off its
+     * start. Carry on from the oldest audio there is. If the station itself is unreachable the
+     * player stays stopped, and pressing play tries again.
+     */
+    private fun recoverBufferedRadio(exo: ExoPlayer, error: androidx.media3.common.PlaybackException) {
+        Log.w(TAG, "buffered radio error: ${error.errorCodeName}", error)
+        val now = SystemClock.elapsedRealtime()
+        if (radioBuffer?.recording?.hasFailed != false || now - lastRadioRecoveryAt < RADIO_RECOVERY_INTERVAL_MS) return
+        lastRadioRecoveryAt = now
+        val fellBehind = generateSequence<Throwable>(error) { it.cause }.any { it is BehindLiveWindowException }
+        if (fellBehind || exo.currentPosition < RADIO_EDGE_MS) exo.seekTo(RADIO_EDGE_MS)
+        exo.prepare()
+    }
+
+    /** Once a second while buffered radio is loaded, playing or paused. */
+    private fun tickRadioBuffer(p: Player) {
+        val buffer = radioBuffer ?: return
+        val rec = buffer.recording ?: return
+        buffer.titleAtPosition(p)?.let { _icyTitle.value = it }
+        if (p.playWhenReady || !rec.isRunning) return
+        // Paused, and the buffer is about to slide past the paused position (or the player gave
+        // up): stop recording rather than lose the user's place and use data indefinitely.
+        if (p.playbackState == Player.STATE_IDLE || (rec.isFull && p.currentPosition < RADIO_EDGE_MS)) {
+            Log.i(TAG, "radio paused for the length of the buffer, recording suspended")
+            rec.suspend()
+            // Nothing left to stay in the foreground for.
+            mediaSession?.let { onUpdateNotification(it, false) }
+        }
+    }
+
+    /**
+     * Media3 leaves the foreground on pause, after which Android may cut the network or kill the
+     * process. Stay while a paused station is still being recorded.
+     */
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        val p = player
+        val recordingPaused = p != null && isRadio(p) &&
+            p.playbackState != Player.STATE_IDLE && radioBuffer?.recording?.isRunning == true
+        super.onUpdateNotification(session, startInForegroundRequired || recordingPaused)
     }
 
     // --- Media resumption ---
@@ -405,6 +529,9 @@ class PlaybackService : MediaLibraryService() {
      * forward across the session, so `PlaybackConnection` never saw more than the
      * title the station started with. Cleared on every item transition so a new
      * station doesn't inherit the previous one's track.
+     *
+     * Buffered radio carries no ICY data to the player; [tickRadioBuffer] publishes the title
+     * for the position being heard instead.
      */
     private val icyMetadataListener = object : Player.Listener {
         override fun onMetadata(metadata: Metadata) {
@@ -517,6 +644,15 @@ class PlaybackService : MediaLibraryService() {
 
     /** Push status/queue to remotes whenever playback state changes. */
     private val remoteBroadcastListener = object : Player.Listener {
+        // Buffered radio refreshes its timeline every couple of seconds as the window slides.
+        // That isn't a queue change.
+        private var queueChanged = false
+
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            val p = player
+            queueChanged = reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED || p == null || !isRadio(p)
+        }
+
         override fun onEvents(p: Player, events: Player.Events) {
             val srv = remoteServer ?: return
             if (events.containsAny(
@@ -535,7 +671,7 @@ class PlaybackService : MediaLibraryService() {
             // snapshot. A media-item transition only moves the now-playing index, so it sends the
             // tiny queueindex frame; re-sending the whole queue on every track change was the
             // largest source of remote traffic and made "next" feel slow on thin clients.
-            if (events.contains(Player.EVENT_TIMELINE_CHANGED)) {
+            if (events.contains(Player.EVENT_TIMELINE_CHANGED) && queueChanged) {
                 srv.broadcastQueue()
             } else if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION)) {
                 srv.broadcastQueueIndex()
@@ -553,6 +689,7 @@ class PlaybackService : MediaLibraryService() {
     private val positionTicker = object : Runnable {
         override fun run() {
             val p = player
+            if (p != null) tickRadioBuffer(p)
             if (p?.isPlaying == true) {
                 recordPlay(listenCounter.check())
                 remoteServer?.broadcastStatus()
@@ -723,6 +860,8 @@ class PlaybackService : MediaLibraryService() {
         }
         mediaSession = null
         player = null
+        radioBuffer?.release()
+        radioBuffer = null
         super.onDestroy()
     }
 
@@ -730,6 +869,10 @@ class PlaybackService : MediaLibraryService() {
         private const val TAG = "PlaybackService"
         private const val POSITION_TICK_MS = 1000L
         private const val PERSIST_EVERY_TICKS = 3
+        private const val RADIO_STEP_BACK_MS = 30_000L
+        // How close to the buffer's start counts as about to fall off it.
+        private const val RADIO_EDGE_MS = 30_000L
+        private const val RADIO_RECOVERY_INTERVAL_MS = 10_000L
 
         // Published as a same-process singleton (not a MediaSession custom
         // command) since PlaybackService has no `android:process` in the
