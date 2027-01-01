@@ -2,7 +2,7 @@
 
 While a radio station plays, the last N minutes are recorded so the listener can pause, rewind and
 return to live. It is built in the Android app (this repo). This file is for building the same feature
-in desktop AltraPlayer (`AltraPlayer`).
+in desktop AltraPlayer.
 
 - **Sections 1-3** describe behaviour and algorithms that should match on both apps.
 - **Section 4** is a proposed desktop design. It comes from reading the desktop source and the BASS help

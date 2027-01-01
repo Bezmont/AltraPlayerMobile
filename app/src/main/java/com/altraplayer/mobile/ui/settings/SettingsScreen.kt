@@ -38,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.altraplayer.mobile.BuildConfig
@@ -50,12 +51,15 @@ import java.text.DateFormat
 import java.util.Date
 import kotlin.math.roundToInt
 
+private const val SOURCE_URL = "https://github.com/Bezmont/AltraPlayerMobile"
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     library: LibraryViewModel,
     onBack: () -> Unit,
     onOpenEqualizer: () -> Unit,
+    onOpenLicenses: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val settings by library.settings.collectAsStateWithLifecycle()
@@ -253,7 +257,7 @@ fun SettingsScreen(
 
             HorizontalDivider()
             SectionHeader("About")
-            AboutSection()
+            AboutSection(onOpenLicenses)
         }
     }
 
@@ -410,8 +414,9 @@ private fun localIpv4Addresses(): List<String> = buildList {
  * so a build newer than the install means the running code is temporary, and we say so.
  */
 @Composable
-private fun AboutSection() {
+private fun AboutSection(onOpenLicenses: () -> Unit) {
     val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     val info = remember {
         runCatching {
             @Suppress("DEPRECATION")
@@ -449,5 +454,14 @@ private fun AboutSection() {
                 }
             }
         },
+    )
+    ListItem(
+        headlineContent = { Text("Source code") },
+        supportingContent = { Text("Free software under the GNU AGPL v3.0, with no warranty") },
+        modifier = Modifier.clickable { runCatching { uriHandler.openUri(SOURCE_URL) } },
+    )
+    ListItem(
+        headlineContent = { Text("Open-source licenses") },
+        modifier = Modifier.clickable { onOpenLicenses() },
     )
 }

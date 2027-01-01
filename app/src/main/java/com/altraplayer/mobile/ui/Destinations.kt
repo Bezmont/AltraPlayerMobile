@@ -23,6 +23,7 @@ object Routes {
     const val SEARCH = "search"
     const val SETTINGS = "settings"
     const val EQUALIZER = "equalizer"
+    const val LICENSES = "licenses"
 
     /** Lyrics for a specific song, or (with the default id) whatever is playing. */
     const val LYRICS = "lyrics?songId={songId}"

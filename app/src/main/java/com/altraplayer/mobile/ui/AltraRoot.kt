@@ -81,6 +81,7 @@ import com.altraplayer.mobile.ui.nowplaying.NowPlayingScreen
 import com.altraplayer.mobile.ui.queue.QueueScreen
 import com.altraplayer.mobile.ui.search.SearchScreen
 import com.altraplayer.mobile.ui.equalizer.EqualizerScreen
+import com.altraplayer.mobile.ui.settings.LicensesScreen
 import com.altraplayer.mobile.ui.settings.SettingsScreen
 
 private val audioPermission: String
@@ -505,7 +506,13 @@ private fun MainScaffold(
                             library,
                             onBack = { navController.popBackStack() },
                             onOpenEqualizer = { navController.navigate(Routes.EQUALIZER) },
+                            onOpenLicenses = { navController.navigate(Routes.LICENSES) },
                         )
+                    }
+                }
+                composable(Routes.LICENSES) {
+                    Box(screenInsets) {
+                        LicensesScreen(onBack = { navController.popBackStack() })
                     }
                 }
                 composable(Routes.EQUALIZER) {
