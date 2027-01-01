@@ -76,7 +76,7 @@ jobs:
           apk="$RUNNER_TEMP/AltraPlayerMobile-$version.apk"
           cp app/build/outputs/apk/release/app-release.apk "$apk"
           gh release create "v$version" "$apk" \
-            --target "$GITHUB_SHA" --title "Altra Player $version" --generate-notes
+            --target "$GITHUB_SHA" --title "Altra Player Mobile $version" --generate-notes
 
       - name: Remove the signing key
         if: always()
