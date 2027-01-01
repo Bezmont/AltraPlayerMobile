@@ -435,6 +435,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     fun setArtworkZoomEnabled(enabled: Boolean) = viewModelScope.launch { settingsRepo.setArtworkZoomEnabled(enabled) }
     fun setRadioBufferMinutes(minutes: Int) = viewModelScope.launch { settingsRepo.setRadioBufferMinutes(minutes) }
     fun setKeepScreenOnMinutes(minutes: Int) = viewModelScope.launch { settingsRepo.setKeepScreenOnMinutes(minutes) }
+    fun setKeepScreenOnOnlyPlaying(enabled: Boolean) = viewModelScope.launch { settingsRepo.setKeepScreenOnOnlyPlaying(enabled) }
 
     fun setRemoteEnabled(enabled: Boolean) = viewModelScope.launch { settingsRepo.setRemoteEnabled(enabled) }
     fun regenerateRemoteToken() = viewModelScope.launch { settingsRepo.regenerateRemoteToken() }

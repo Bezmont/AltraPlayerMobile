@@ -134,6 +134,14 @@ fun SettingsScreen(
                 },
                 modifier = Modifier.clickable { choosingScreenTime = true },
             )
+            if (settings.keepScreenOnMinutes != 0) {
+                SwitchRow(
+                    title = "Only while playing",
+                    subtitle = "Use Android's screen timeout when paused or stopped",
+                    checked = settings.keepScreenOnOnlyPlaying,
+                    onChange = { library.setKeepScreenOnOnlyPlaying(it) },
+                )
+            }
 
             HorizontalDivider()
             SectionHeader("Library")

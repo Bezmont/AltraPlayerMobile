@@ -70,6 +70,8 @@ data class AppSettings(
      * touch: 0 = follow Android's timeout, [KEEP_SCREEN_ALWAYS] = never turn off.
      */
     val keepScreenOnMinutes: Int = 0,
+    /** Apply [keepScreenOnMinutes] only while music or radio is playing. */
+    val keepScreenOnOnlyPlaying: Boolean = true,
 ) {
     val hasMusicFolder: Boolean
         get() = musicFolderRelativePath != null || musicFolderAbsolutePath != null
@@ -120,6 +122,7 @@ class SettingsRepository(private val context: Context) {
         val PHONE_PLAYLIST_EXPORT_DISMISSED = booleanPreferencesKey("phone_playlist_export_dismissed")
         val RADIO_BUFFER_MINUTES = intPreferencesKey("radio_buffer_minutes")
         val KEEP_SCREEN_ON_MINUTES = intPreferencesKey("keep_screen_on_minutes")
+        val KEEP_SCREEN_ON_ONLY_PLAYING = booleanPreferencesKey("keep_screen_on_only_playing")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -154,6 +157,7 @@ class SettingsRepository(private val context: Context) {
             phonePlaylistExportDismissed = prefs[Keys.PHONE_PLAYLIST_EXPORT_DISMISSED] ?: false,
             radioBufferMinutes = (prefs[Keys.RADIO_BUFFER_MINUTES] ?: 30).coerceIn(0, 60),
             keepScreenOnMinutes = prefs[Keys.KEEP_SCREEN_ON_MINUTES] ?: 0,
+            keepScreenOnOnlyPlaying = prefs[Keys.KEEP_SCREEN_ON_ONLY_PLAYING] ?: true,
         )
     }
 
@@ -195,6 +199,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setKeepScreenOnMinutes(minutes: Int) =
         edit { it[Keys.KEEP_SCREEN_ON_MINUTES] = minutes }
+
+    suspend fun setKeepScreenOnOnlyPlaying(enabled: Boolean) =
+        edit { it[Keys.KEEP_SCREEN_ON_ONLY_PLAYING] = enabled }
 
     // --- Remote control ---
     /** Enable/disable the remote server; generates a pairing token on first enable. */
