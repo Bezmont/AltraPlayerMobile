@@ -31,7 +31,7 @@ Open the project in Android Studio and run it, or build from a terminal with JDK
 
 ## License
 
-Copyright (C) 2026 Jezric Software [http://jezric.com/software](http://jezric.com/software)
+Copyright (C) 2026 Jezric Software [https://jezric.com/software](https://jezric.com/software)
 
 Altra Player is free software under the [GNU Affero General Public License v3.0](LICENSE). It comes with no warranty. Third-party software is credited in [third_party_notices.txt](app/src/main/assets/third_party_notices.txt), also shown in the app under Settings → About.
 
