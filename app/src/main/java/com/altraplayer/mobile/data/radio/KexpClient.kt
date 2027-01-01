@@ -1,6 +1,7 @@
 package com.altraplayer.mobile.data.radio
 
 import android.util.Log
+import com.altraplayer.mobile.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -25,7 +26,7 @@ class KexpClient {
             title = "KEXP 90.3 FM",
             description = "Seattle's independent, listener-powered music discovery station",
             // Local drawable (KEXP has no station artwork API) — see res/drawable/kexp.png.
-            imageUrl = "android.resource://com.altraplayer.mobile/drawable/kexp",
+            imageUrl = "android.resource://${BuildConfig.APPLICATION_ID}/drawable/kexp",
             playlistUrl = null,
             streamUrl = STREAM_URL,
         ),

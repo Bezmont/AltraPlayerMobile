@@ -1,5 +1,7 @@
 package com.altraplayer.mobile.data.radio
 
+import com.altraplayer.mobile.BuildConfig
+
 /**
  * Classical KING FM 98.1 (Seattle) is a single always-on stream, not a directory
  * like SomaFM, so [stations] just returns one fixed [RadioStation] whose
@@ -15,7 +17,7 @@ class ClassicalKingClient {
             title = "Classical KING FM",
             description = "Classical music for the Pacific Northwest, 98.1 FM Seattle",
             // Local drawable (KING FM has no station artwork API) — see res/drawable/king.png.
-            imageUrl = "android.resource://com.altraplayer.mobile/drawable/king",
+            imageUrl = "android.resource://${BuildConfig.APPLICATION_ID}/drawable/king",
             playlistUrl = null,
             streamUrl = STREAM_URL,
         ),

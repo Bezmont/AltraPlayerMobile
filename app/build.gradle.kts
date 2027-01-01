@@ -22,12 +22,16 @@ val commitHash = git("rev-parse", "--short", "HEAD") ?: "unknown"
 val isDirty = git("status", "--porcelain") != null
 val buildTimeMillis = System.currentTimeMillis()
 
+// The release key lives outside the repo.
+val keystore = providers.environmentVariable("ALTRAPLAYERMOBILE_KEYSTORE").orNull
+
 android {
     namespace = "com.altraplayer.mobile"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.altraplayer.mobile"
+        // Can never change once the app is on the Play Store.
+        applicationId = "com.jezric.altraplayer.mobile"
         minSdk = 24
         targetSdk = 35
         // versionCode must never go down for an install over an existing one; the commit
@@ -43,6 +47,17 @@ android {
         }
     }
 
+    signingConfigs {
+        if (keystore != null) {
+            create("release") {
+                storeFile = file(keystore)
+                storePassword = System.getenv("ALTRAPLAYERMOBILE_KEYSTORE_PASSWORD")
+                keyAlias = "altraplayermobile"
+                keyPassword = System.getenv("ALTRAPLAYERMOBILE_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -50,6 +65,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            // Without the key it can still be tried on a phone, but not published.
+            signingConfig = signingConfigs.getByName(if (keystore != null) "release" else "debug")
         }
     }
 
