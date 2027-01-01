@@ -204,8 +204,8 @@ Any addition must be made in both apps together.
 where the parser output was byte-identical to the input audio; seeking, skipping, go live, and pause then swipe
 away, on a phone by the user.
 
-**Not yet confirmed on a phone:** the Stop button, the seek bar fix in section 3, a pause long enough to fill the
-buffer, and listening for clicks at segment joins.
+**Also confirmed on a phone by the user:** the Stop button, the seek bar fix in section 3, a pause long enough to
+fill the buffer, and no clicks at segment joins.
 
 **To decide for desktop:**
 1. Should a paused, recording station keep Windows awake?
