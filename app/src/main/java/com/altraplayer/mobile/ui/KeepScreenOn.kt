@@ -20,14 +20,17 @@ import kotlinx.coroutines.launch
 
 /**
  * The "Keep screen on while charging" setting: holds the window's keep-screen-on flag while the
- * device is plugged in, until the chosen time has passed since the last touch. After that
- * Android's own timeout applies again, so this can lengthen that timeout but never shorten it.
+ * device is plugged in and (unless that option is off) something is playing, until the chosen
+ * time has passed since the last touch or since playback started. After that Android's own
+ * timeout applies again, so this can lengthen that timeout but never shorten it.
  */
 class KeepScreenOn(private val activity: ComponentActivity) : DefaultLifecycleObserver {
 
     private val handler = Handler(Looper.getMainLooper())
     private val expire = Runnable { setFlag(false) }
     private var minutes = 0
+    private var onlyPlaying = true
+    private var playing = false
     private var pluggedIn = false
 
     private val batteryReceiver = object : BroadcastReceiver() {
@@ -38,12 +41,20 @@ class KeepScreenOn(private val activity: ComponentActivity) : DefaultLifecycleOb
         activity.lifecycle.addObserver(this)
         activity.lifecycleScope.launch {
             activity.appContainer.settingsRepository.settings
-                .map { it.keepScreenOnMinutes }
+                .map { it.keepScreenOnMinutes to it.keepScreenOnOnlyPlaying }
                 .distinctUntilChanged()
-                .collect {
-                    minutes = it
+                .collect { (newMinutes, newOnlyPlaying) ->
+                    minutes = newMinutes
+                    onlyPlaying = newOnlyPlaying
                     restart()
                 }
+        }
+        activity.lifecycleScope.launch {
+            activity.appContainer.playbackConnection.isPlaying.collect {
+                playing = it
+                // With the option off, play and pause mustn't restart the clock.
+                if (onlyPlaying) restart()
+            }
         }
     }
 
@@ -70,7 +81,7 @@ class KeepScreenOn(private val activity: ComponentActivity) : DefaultLifecycleOb
 
     private fun restart() {
         handler.removeCallbacks(expire)
-        val on = pluggedIn && minutes != 0
+        val on = pluggedIn && minutes != 0 && (playing || !onlyPlaying)
         setFlag(on)
         if (on && minutes != KEEP_SCREEN_ALWAYS) handler.postDelayed(expire, minutes * 60_000L)
     }
