@@ -1,3 +1,5 @@
+<img src="docs/icon.png" alt="Altra Player icon" width="128">
+
 # Altra Player (mobile)
 
 A native Android music player for the audio files on your phone, with internet radio built in. This is the mobile counterpart of the Altra Player desktop app.
