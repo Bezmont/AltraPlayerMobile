@@ -175,7 +175,7 @@ class PlaybackService : MediaLibraryService() {
      * new one stays idle until something prepares the player.
      */
     private fun discardRadioBuffer(exo: ExoPlayer) {
-        Log.i(TAG, "app swiped away with radio paused, discarding its buffer")
+        Log.i(TAG, "radio stopped, discarding its buffer")
         val items = (0 until exo.mediaItemCount).map { exo.getMediaItemAt(it) }
         val index = exo.currentMediaItemIndex
         exo.stop()
@@ -253,6 +253,7 @@ class PlaybackService : MediaLibraryService() {
      * What the media session drives. Identical to the ExoPlayer except that "previous" on
      * buffered radio steps back a little; the default would jump to the start of the
      * buffer, up to an hour ago. ("Next" already means "go to live" for a live stream.)
+     * "Stop" on radio, from the app's button or the system, also ends the recording.
      */
     private inner class SessionPlayer(private val exo: ExoPlayer) : ForwardingPlayer(exo) {
         override fun seekToPrevious() {
@@ -260,6 +261,16 @@ class PlaybackService : MediaLibraryService() {
                 exo.seekTo((exo.currentPosition - RADIO_STEP_BACK_MS).coerceAtLeast(0))
             } else {
                 super.seekToPrevious()
+            }
+        }
+
+        override fun stop() {
+            if (isRadio(exo)) {
+                // First, so that setting the items again doesn't start a new recording.
+                exo.pause()
+                discardRadioBuffer(exo)
+            } else {
+                super.stop()
             }
         }
     }

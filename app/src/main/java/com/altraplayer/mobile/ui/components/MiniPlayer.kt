@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -40,7 +41,7 @@ import com.altraplayer.mobile.data.model.Song
  *
  * [onSwitchToRadio] / [onReturnToLocalQueue] hop between the two modes; pass null
  * for whichever isn't available (nothing to resume / no preserved queue) and its
- * button is omitted. The title/subtitle shrink to fit whatever buttons show.
+ * button is omitted. [onStopRadio] is likewise null when no station is streaming. The title/subtitle shrink to fit whatever buttons show.
  */
 @Composable
 fun MiniPlayer(
@@ -55,6 +56,7 @@ fun MiniPlayer(
     radio: RadioDisplay? = null,
     onSwitchToRadio: (() -> Unit)? = null,
     onReturnToLocalQueue: (() -> Unit)? = null,
+    onStopRadio: (() -> Unit)? = null,
 ) {
     AnimatedVisibility(
         visible = song != null || radio != null,
@@ -125,6 +127,11 @@ fun MiniPlayer(
                             }
                         }
                     } else {
+                        onStopRadio?.let { stop ->
+                            IconButton(onClick = stop) {
+                                Icon(Icons.Filled.Stop, contentDescription = "Stop")
+                            }
+                        }
                         onReturnToLocalQueue?.let { back ->
                             IconButton(onClick = back) {
                                 Icon(Icons.Filled.LibraryMusic, contentDescription = "Local queue")

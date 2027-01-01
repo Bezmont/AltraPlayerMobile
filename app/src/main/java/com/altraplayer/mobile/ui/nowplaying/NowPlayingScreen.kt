@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Replay30
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -118,6 +119,7 @@ fun NowPlayingScreen(
     val currentRadioStation by playback.currentRadioStation.collectAsStateWithLifecycle()
     val radioTrackTitle by playback.radioTrackTitle.collectAsStateWithLifecycle()
     val radioRewind by playback.radioRewind.collectAsStateWithLifecycle()
+    val canStopRadio by playback.canStopRadio.collectAsStateWithLifecycle()
     // Radio mode can be active with nothing actually streaming — entered via the
     // remote's pick-nothing "playtype" toggle when there's no last-played station
     // to resume (see PlaybackConnection.enterRadioMode). Treat it as radio for
@@ -471,6 +473,20 @@ fun NowPlayingScreen(
                         contentDescription = if (isPlaying) "Pause" else "Play",
                         tint = onBackdrop,
                         modifier = Modifier.size(64.dp),
+                    )
+                }
+            }
+            if (isRadio && !noStationLoaded) {
+                IconButton(
+                    onClick = { playback.stopRadio() },
+                    enabled = canStopRadio,
+                    modifier = Modifier.size(56.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Stop,
+                        contentDescription = "Stop",
+                        tint = onBackdrop.copy(alpha = if (canStopRadio) 1f else 0.4f),
+                        modifier = Modifier.size(40.dp),
                     )
                 }
             }

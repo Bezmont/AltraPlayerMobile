@@ -156,6 +156,7 @@ private fun MainScaffold(
     val playback = LocalPlayback.current
     val currentMediaId by playback.currentMediaId.collectAsStateWithLifecycle()
     val isPlaying by playback.isPlaying.collectAsStateWithLifecycle()
+    val canStopRadio by playback.canStopRadio.collectAsStateWithLifecycle()
     val positionMs by playback.positionMs.collectAsStateWithLifecycle()
     val durationMs by playback.durationMs.collectAsStateWithLifecycle()
     val songsById by library.songsById.collectAsStateWithLifecycle()
@@ -562,6 +563,7 @@ private fun MainScaffold(
                         // placeholder shows — would otherwise silently resume
                         // whatever local queue is paused underneath it.
                         onTogglePlayPause = { if (!radioNoStationLoaded) playback.togglePlayPause() },
+                        onStopRadio = if (canStopRadio) playback::stopRadio else null,
                         onNext = { playback.next() },
                         // Mode switches, mirroring the pair on Now Playing:
                         // resume the last station while music plays, and go back

@@ -82,6 +82,10 @@ class PlaybackConnection(
     private val _radioRewind = MutableStateFlow<RadioRewind?>(null)
     val radioRewind = _radioRewind.asStateFlow()
 
+    /** Whether a station is streaming or recording, playing or paused, so [stopRadio] has something to do. */
+    private val _canStopRadio = MutableStateFlow(false)
+    val canStopRadio = _canStopRadio.asStateFlow()
+
     private val _shuffleEnabled = MutableStateFlow(false)
     val shuffleEnabled = _shuffleEnabled.asStateFlow()
 
@@ -249,6 +253,8 @@ class PlaybackConnection(
                 _hasRadioStationToResume.value = true
             }
         }
+        // Idle but still wanting to play is a failed stream, which may yet be reconnecting.
+        _canStopRadio.value = isRadio && (c.playbackState != Player.STATE_IDLE || c.playWhenReady)
         // The local music queue is the live player queue, unless radio has taken
         // over the player — then it's the snapshot we set aside.
         _localQueueCount.value = if (isRadio) (localQueueSnapshot?.items?.size ?: 0) else c.mediaItemCount
@@ -468,6 +474,15 @@ class PlaybackConnection(
         } else {
             c.play()
         }
+    }
+
+    /**
+     * Stop streaming and delete the rewind buffer (see `PlaybackService.SessionPlayer.stop`). The
+     * station stays loaded; play reconnects at live.
+     */
+    fun stopRadio() {
+        val c = controller ?: return
+        if (c.currentMediaItem?.mediaId?.startsWith(RADIO_ID_PREFIX) == true) c.stop()
     }
 
     /** Make sure the loaded item is playing, without restarting it. */

@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -81,6 +82,7 @@ fun RadioScreen(
     val currentStation by playback.currentRadioStation.collectAsStateWithLifecycle()
     val radioTrackTitle by playback.radioTrackTitle.collectAsStateWithLifecycle()
     val isPlaying by playback.isPlaying.collectAsStateWithLifecycle()
+    val canStop by playback.canStopRadio.collectAsStateWithLifecycle()
     // Anything loaded (station or library track) means the mini player is showing.
     val currentMediaId by playback.currentMediaId.collectAsStateWithLifecycle()
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -136,13 +138,13 @@ fun RadioScreen(
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     if (favStations.isNotEmpty()) {
                         sectionHeader("Favorites")
-                        stationRows(favStations, favorites, currentStation?.id, isPlaying, radio) { station ->
+                        stationRows(favStations, favorites, currentStation?.id, isPlaying, canStop, radio) { station ->
                             radio.play(station)
                             openStation(station)
                         }
                         sectionHeader("All stations")
                     }
-                    stationRows(otherStations, favorites, currentStation?.id, isPlaying, radio) { station ->
+                    stationRows(otherStations, favorites, currentStation?.id, isPlaying, canStop, radio) { station ->
                         radio.play(station)
                         openStation(station)
                     }
@@ -162,7 +164,14 @@ fun RadioScreen(
         Row(modifier.fillMaxSize()) {
             browser(Modifier.weight(1f).fillMaxHeight())
             Box(Modifier.weight(1f).fillMaxHeight().padding(bottom = miniReserve)) {
-                CurrentStationPane(currentStation, radioTrackTitle, isPlaying, onTogglePlayPause = playback::togglePlayPause)
+                CurrentStationPane(
+                    currentStation,
+                    radioTrackTitle,
+                    isPlaying,
+                    canStop,
+                    onTogglePlayPause = playback::togglePlayPause,
+                    onStop = playback::stopRadio,
+                )
             }
         }
     }
@@ -178,7 +187,9 @@ private fun CurrentStationPane(
     station: RadioStation?,
     trackTitle: String?,
     isPlaying: Boolean,
+    canStop: Boolean,
     onTogglePlayPause: () -> Unit,
+    onStop: () -> Unit,
 ) {
     if (station == null) {
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
@@ -221,7 +232,10 @@ private fun CurrentStationPane(
             textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().padding(top = 4.dp).basicMarquee(),
         )
-        PlayPauseButton(isPlaying, onTogglePlayPause)
+        Row {
+            PlayPauseButton(isPlaying, onTogglePlayPause)
+            StopButton(enabled = canStop, onStop)
+        }
     }
 }
 
@@ -232,6 +246,18 @@ private fun PlayPauseButton(isPlaying: Boolean, onClick: () -> Unit) {
             if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
             contentDescription = if (isPlaying) "Pause" else "Play",
             tint = MaterialTheme.colorScheme.primary,
+        )
+    }
+}
+
+/** Ends the stream and deletes its rewind buffer, where pause keeps recording. */
+@Composable
+private fun StopButton(enabled: Boolean, onClick: () -> Unit) {
+    IconButton(onClick = onClick, enabled = enabled) {
+        Icon(
+            Icons.Filled.Stop,
+            contentDescription = "Stop",
+            tint = MaterialTheme.colorScheme.primary.copy(alpha = if (enabled) 1f else 0.4f),
         )
     }
 }
@@ -248,12 +274,13 @@ private fun LazyListScope.sectionHeader(text: String) {
     }
 }
 
-/** Station rows with a trailing favorite (star) toggle, plus play/pause on the current one. */
+/** Station rows with a trailing favorite (star) toggle, plus play/pause and stop on the current one. */
 private fun LazyListScope.stationRows(
     stations: List<RadioStation>,
     favorites: Set<String>,
     selectedId: String?,
     isPlaying: Boolean,
+    canStop: Boolean,
     radio: RadioViewModel,
     onClick: (RadioStation) -> Unit,
 ) {
@@ -268,6 +295,7 @@ private fun LazyListScope.stationRows(
             trailingContent = {
                 if (station.id == selectedId) {
                     PlayPauseButton(isPlaying, onClick = radio.playback::togglePlayPause)
+                    StopButton(enabled = canStop, onClick = radio.playback::stopRadio)
                 }
                 IconButton(onClick = { radio.toggleFavorite(station) }) {
                     Icon(
