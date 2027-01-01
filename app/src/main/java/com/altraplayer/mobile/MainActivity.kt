@@ -8,15 +8,24 @@ import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.altraplayer.mobile.ui.AltraRoot
+import com.altraplayer.mobile.ui.KeepScreenOn
 import com.altraplayer.mobile.ui.LibraryViewModel
 import com.altraplayer.mobile.ui.RadioViewModel
 import com.altraplayer.mobile.ui.theme.AltraPlayerMobileTheme
 
 class MainActivity : ComponentActivity() {
 
+    private lateinit var keepScreenOn: KeepScreenOn
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        keepScreenOn.onUserInteraction()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        keepScreenOn = KeepScreenOn(this)
         setContent {
             val library: LibraryViewModel = viewModel()
             val radio: RadioViewModel = viewModel()

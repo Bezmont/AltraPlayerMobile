@@ -86,6 +86,7 @@ dependencies {
 
     // Media3 / ExoPlayer — the audio engine (FLAC, MP3, WAV, ... + gapless)
     implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.exoplayer.hls)
     implementation(libs.androidx.media3.session)
     implementation(libs.androidx.media3.common)
 

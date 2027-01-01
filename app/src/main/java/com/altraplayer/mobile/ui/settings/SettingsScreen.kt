@@ -25,12 +25,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -40,11 +42,13 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.altraplayer.mobile.BuildConfig
 import com.altraplayer.mobile.data.ArtistViewMode
+import com.altraplayer.mobile.data.KEEP_SCREEN_ALWAYS
 import com.altraplayer.mobile.data.ThemeMode
 import com.altraplayer.mobile.data.resolveFolderSelection
 import com.altraplayer.mobile.ui.LibraryViewModel
 import java.text.DateFormat
 import java.util.Date
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -57,6 +61,7 @@ fun SettingsScreen(
     val settings by library.settings.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var editingToken by remember { mutableStateOf(false) }
+    var choosingScreenTime by remember { mutableStateOf(false) }
     val folderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
@@ -119,6 +124,17 @@ fun SettingsScreen(
                 )
             }
 
+            ListItem(
+                headlineContent = { Text("Keep screen on while charging") },
+                supportingContent = {
+                    Text(
+                        keepScreenOnLabel(settings.keepScreenOnMinutes) +
+                            if (settings.keepScreenOnMinutes > 0) " after the last touch, while the app is open" else "",
+                    )
+                },
+                modifier = Modifier.clickable { choosingScreenTime = true },
+            )
+
             HorizontalDivider()
             SectionHeader("Library")
             ListItem(
@@ -179,6 +195,13 @@ fun SettingsScreen(
             )
 
             HorizontalDivider()
+            SectionHeader("Radio")
+            RadioBufferRow(
+                minutes = settings.radioBufferMinutes,
+                onChange = { library.setRadioBufferMinutes(it) },
+            )
+
+            HorizontalDivider()
             SectionHeader("Remote control")
             SwitchRow(
                 title = "Enable remote control",
@@ -224,6 +247,30 @@ fun SettingsScreen(
             SectionHeader("About")
             AboutSection()
         }
+    }
+
+    if (choosingScreenTime) {
+        AlertDialog(
+            onDismissRequest = { choosingScreenTime = false },
+            title = { Text("Keep screen on while charging") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    KEEP_SCREEN_ON_CHOICES.forEach { minutes ->
+                        Row(
+                            selected = settings.keepScreenOnMinutes == minutes,
+                            label = keepScreenOnLabel(minutes),
+                            onClick = {
+                                library.setKeepScreenOnMinutes(minutes)
+                                choosingScreenTime = false
+                            },
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { choosingScreenTime = false }) { Text("Cancel") }
+            },
+        )
     }
 
     if (editingToken) {
@@ -288,6 +335,49 @@ private fun SwitchRow(title: String, subtitle: String?, checked: Boolean, onChan
         supportingContent = subtitle?.let { { Text(it) } },
         trailingContent = { Switch(checked = checked, onCheckedChange = onChange) },
         modifier = Modifier.clickable { onChange(!checked) },
+    )
+}
+
+private val KEEP_SCREEN_ON_CHOICES = listOf(0, 2, 5, 10, 15, 30, 60, 120, KEEP_SCREEN_ALWAYS)
+
+private fun keepScreenOnLabel(minutes: Int): String = when (minutes) {
+    0 -> "Use Android's screen timeout"
+    KEEP_SCREEN_ALWAYS -> "Always on"
+    60 -> "1 hour"
+    120 -> "2 hours"
+    else -> "$minutes minutes"
+}
+
+/** 0–60 minutes in steps of 5; saved when the thumb is released. */
+@Composable
+private fun RadioBufferRow(minutes: Int, onChange: (Int) -> Unit) {
+    var value by remember(minutes) { mutableFloatStateOf(minutes.toFloat()) }
+    val shown = value.roundToInt()
+    ListItem(
+        headlineContent = { Text("Rewind buffer") },
+        supportingContent = {
+            Column {
+                Text(
+                    if (shown == 0) {
+                        "Off. Stations play directly, with nothing kept."
+                    } else {
+                        "Keeps the last $shown minutes of the station you're playing, up to about " +
+                            "${shown * 2} MB. Recording continues while paused, for up to that long."
+                    },
+                )
+                Slider(
+                    value = value,
+                    onValueChange = { value = it },
+                    onValueChangeFinished = { onChange(value.roundToInt()) },
+                    valueRange = 0f..60f,
+                    steps = 11,
+                )
+                Text(
+                    "Turning the buffer on or off applies the next time you switch station.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        },
     )
 }
 

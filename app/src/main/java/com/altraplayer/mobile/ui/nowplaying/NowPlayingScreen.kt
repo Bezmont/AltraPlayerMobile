@@ -29,6 +29,7 @@ import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Forward30
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Lyrics
@@ -38,9 +39,11 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
+import androidx.compose.material.icons.filled.Replay30
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -78,6 +81,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.altraplayer.mobile.data.nameKey
 import com.altraplayer.mobile.data.radio.RadioService
 import com.altraplayer.mobile.data.radio.RadioTrack
+import com.altraplayer.mobile.playback.radiobuffer.RadioRewind
 import com.altraplayer.mobile.ui.LibraryViewModel
 import com.altraplayer.mobile.ui.LocalPlayback
 import com.altraplayer.mobile.ui.RadioViewModel
@@ -114,6 +118,8 @@ fun NowPlayingScreen(
     // transport instead of `song` (which stays null for a radio media id).
     val currentRadioStation by playback.currentRadioStation.collectAsStateWithLifecycle()
     val radioTrackTitle by playback.radioTrackTitle.collectAsStateWithLifecycle()
+    val radioRewind by playback.radioRewind.collectAsStateWithLifecycle()
+    val canStopRadio by playback.canStopRadio.collectAsStateWithLifecycle()
     // Radio mode can be active with nothing actually streaming — entered via the
     // remote's pick-nothing "playtype" toggle when there's no last-played station
     // to resume (see PlaybackConnection.enterRadioMode). Treat it as radio for
@@ -408,8 +414,10 @@ fun NowPlayingScreen(
     }
 
     val seekBar: @Composable () -> Unit = {
-        // Radio is a live stream with no meaningful position/duration to show.
-        if (!isRadio) {
+        // Radio has no track position; with the buffer on, it shows how far back from live.
+        if (isRadio) {
+            radioRewind?.let { RadioSeekBar(it, onBackdrop, onSeek = playback::seekRadio) }
+        } else {
             Slider(
                 value = sliderValue.coerceIn(0f, maxValue),
                 onValueChange = { scrubbing = true; scrubValue = it },
@@ -431,10 +439,26 @@ fun NowPlayingScreen(
     val transport: @Composable () -> Unit = {
         Row(
             Modifier.fillMaxWidth().padding(vertical = 8.dp),
-            horizontalArrangement = if (isRadio) Arrangement.Center else Arrangement.SpaceEvenly,
+            horizontalArrangement = if (isRadio && radioRewind == null) Arrangement.Center else Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // A live stream has no previous/next track — only play/pause applies.
+            // A live stream has no previous/next track; a buffered one can step in time.
+            val rewind = radioRewind.takeIf { isRadio }
+            if (rewind != null) {
+                val enabled = rewind.availableMs > RadioRewind.LIVE_TOLERANCE_MS
+                IconButton(
+                    onClick = { playback.skipRadio(-30_000) },
+                    enabled = enabled,
+                    modifier = Modifier.size(56.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Replay30,
+                        contentDescription = "Back 30 seconds",
+                        tint = onBackdrop.copy(alpha = if (enabled) 1f else 0.4f),
+                        modifier = Modifier.size(40.dp),
+                    )
+                }
+            }
             if (!isRadio) {
                 IconButton(onClick = { playback.previous() }, modifier = Modifier.size(56.dp)) {
                     Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous", tint = onBackdrop, modifier = Modifier.size(40.dp))
@@ -449,6 +473,34 @@ fun NowPlayingScreen(
                         contentDescription = if (isPlaying) "Pause" else "Play",
                         tint = onBackdrop,
                         modifier = Modifier.size(64.dp),
+                    )
+                }
+            }
+            if (isRadio && !noStationLoaded) {
+                IconButton(
+                    onClick = { playback.stopRadio() },
+                    enabled = canStopRadio,
+                    modifier = Modifier.size(56.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Stop,
+                        contentDescription = "Stop",
+                        tint = onBackdrop.copy(alpha = if (canStopRadio) 1f else 0.4f),
+                        modifier = Modifier.size(40.dp),
+                    )
+                }
+            }
+            if (rewind != null) {
+                IconButton(
+                    onClick = { playback.skipRadio(30_000) },
+                    enabled = !rewind.isLive,
+                    modifier = Modifier.size(56.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Forward30,
+                        contentDescription = "Forward 30 seconds",
+                        tint = onBackdrop.copy(alpha = if (rewind.isLive) 0.4f else 1f),
+                        modifier = Modifier.size(40.dp),
                     )
                 }
             }
@@ -583,6 +635,7 @@ fun NowPlayingScreen(
                     if (showingHistoryPane) {
                         Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
                             trackInfo()
+                            seekBar()
                             transport()
                             secondary()
                             RadioHistoryList(
@@ -621,6 +674,49 @@ fun NowPlayingScreen(
             zoom,
             if (isRadio) currentRadioStation?.imageUrl?.let { Uri.parse(it) } else song?.artworkUri,
         )
+    }
+}
+
+/**
+ * Seek bar for a buffered station. The right end is live and the left end the oldest audio kept;
+ * the value is time back from live, so the thumb and a drag hold still while the buffer slides.
+ */
+@Composable
+private fun RadioSeekBar(rewind: RadioRewind, onBackdrop: Color, onSeek: (behindLiveMs: Long) -> Unit) {
+    var scrubbing by remember { mutableStateOf(false) }
+    var scrubValue by remember { mutableFloatStateOf(0f) }
+    // Always a non-empty range; it grows as the station plays.
+    val oldest = -rewind.availableMs.coerceAtLeast(1_000L).toFloat()
+    val value = (if (scrubbing) scrubValue else -rewind.behindLiveMs.toFloat()).coerceIn(oldest, 0f)
+    val atLive = -value <= RadioRewind.LIVE_TOLERANCE_MS
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Slider(
+            value = value,
+            onValueChange = { scrubbing = true; scrubValue = it },
+            onValueChangeFinished = {
+                onSeek((-scrubValue).toLong())
+                scrubbing = false
+            },
+            valueRange = oldest..0f,
+            enabled = rewind.availableMs > RadioRewind.LIVE_TOLERANCE_MS,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (atLive) "${formatDuration(rewind.availableMs)} available" else "-${formatDuration((-value).toLong())}",
+                style = MaterialTheme.typography.labelMedium,
+                color = onBackdrop,
+            )
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { onSeek(0) }, enabled = !atLive) {
+                Text(
+                    if (atLive) "\u25CF LIVE" else "GO LIVE",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = onBackdrop,
+                )
+            }
+        }
     }
 }
 
